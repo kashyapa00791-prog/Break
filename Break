@@ -1,0 +1,1026 @@
+--========================================================
+-- MOBILE STUDIO TEST CONTROLLER
+-- LocalScript
+-- Put in StarterPlayer > StarterPlayerScripts
+--========================================================
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+--========================================================
+-- SETTINGS
+--========================================================
+
+local NORMAL_SPEED = 16
+local TEST_SPEED = 60
+local FLY_SPEED = 55
+
+local MIN_SPEED = 16
+local MAX_SPEED = 200
+
+local MIN_FLY_SPEED = 16
+local MAX_FLY_SPEED = 200
+
+--========================================================
+-- STATE
+--========================================================
+
+local State = {
+	Fly = false,
+	Speed = false,
+	Noclip = false,
+	ESP = false,
+	Target = false,
+	Health = false,
+}
+
+local Character
+local Humanoid
+local RootPart
+
+local flyVelocity
+local flyAttachment
+local flyConnection
+
+local movingUp = false
+local movingDown = false
+
+local espObjects = {}
+local targetHighlight
+local healthConnection
+
+--========================================================
+-- CHARACTER SETUP
+--========================================================
+
+local function getCharacter()
+	Character = LocalPlayer.Character
+	if not Character then
+		return false
+	end
+
+	Humanoid = Character:FindFirstChildOfClass("Humanoid")
+	RootPart = Character:FindFirstChild("HumanoidRootPart")
+
+	return Humanoid ~= nil and RootPart ~= nil
+end
+
+getCharacter()
+
+--========================================================
+-- GUI
+--========================================================
+
+local Gui = Instance.new("ScreenGui")
+Gui.Name = "MobileStudioController"
+Gui.ResetOnSpawn = false
+Gui.IgnoreGuiInset = true
+Gui.DisplayOrder = 100
+Gui.Parent = PlayerGui
+
+local Main = Instance.new("Frame")
+Main.Size = UDim2.fromOffset(225, 355)
+Main.Position = UDim2.new(0.5, -112, 0.5, -177)
+Main.BackgroundColor3 = Color3.fromRGB(20, 23, 32)
+Main.BorderSizePixel = 0
+Main.Parent = Gui
+
+Instance.new("UICorner", Main).CornerRadius = UDim.new(0, 10)
+
+local MainStroke = Instance.new("UIStroke")
+MainStroke.Color = Color3.fromRGB(70, 120, 220)
+MainStroke.Thickness = 1.5
+MainStroke.Parent = Main
+
+--========================================================
+-- HEADER
+--========================================================
+
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 38)
+Header.BackgroundColor3 = Color3.fromRGB(34, 43, 65)
+Header.BorderSizePixel = 0
+Header.Parent = Main
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -70, 1, 0)
+Title.Position = UDim2.fromOffset(8, 0)
+Title.BackgroundTransparency = 1
+Title.Text = "🛠 Mobile Test"
+Title.TextColor3 = Color3.new(1, 1, 1)
+Title.TextSize = 14
+Title.Font = Enum.Font.GothamBold
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Parent = Header
+
+local Minimize = Instance.new("TextButton")
+Minimize.Size = UDim2.fromOffset(27, 27)
+Minimize.Position = UDim2.new(1, -61, 0, 5)
+Minimize.BackgroundColor3 = Color3.fromRGB(205, 165, 50)
+Minimize.Text = "—"
+Minimize.TextColor3 = Color3.new(1, 1, 1)
+Minimize.TextSize = 16
+Minimize.Font = Enum.Font.GothamBold
+Minimize.Parent = Header
+
+Instance.new("UICorner", Minimize).CornerRadius = UDim.new(0, 6)
+
+local Close = Instance.new("TextButton")
+Close.Size = UDim2.fromOffset(27, 27)
+Close.Position = UDim2.new(1, -31, 0, 5)
+Close.BackgroundColor3 = Color3.fromRGB(200, 60, 60)
+Close.Text = "×"
+Close.TextColor3 = Color3.new(1, 1, 1)
+Close.TextSize = 18
+Close.Font = Enum.Font.GothamBold
+Close.Parent = Header
+
+Instance.new("UICorner", Close).CornerRadius = UDim.new(0, 6)
+
+--========================================================
+-- CONTENT
+--========================================================
+
+local Content = Instance.new("ScrollingFrame")
+Content.Size = UDim2.new(1, -12, 1, -46)
+Content.Position = UDim2.fromOffset(6, 43)
+Content.BackgroundTransparency = 1
+Content.BorderSizePixel = 0
+Content.ScrollBarThickness = 2
+Content.Parent = Main
+
+local Layout = Instance.new("UIListLayout")
+Layout.Padding = UDim.new(0, 5)
+Layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+Layout.Parent = Content
+
+local function updateCanvas()
+	Content.CanvasSize = UDim2.fromOffset(
+		0,
+		Layout.AbsoluteContentSize.Y + 8
+	)
+end
+
+Layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(updateCanvas)
+
+--========================================================
+-- STATUS
+--========================================================
+
+local Status = Instance.new("TextLabel")
+Status.Size = UDim2.new(1, -4, 0, 30)
+Status.BackgroundColor3 = Color3.fromRGB(29, 42, 48)
+Status.Text = "✓ Ready"
+Status.TextColor3 = Color3.fromRGB(80, 255, 120)
+Status.TextSize = 11
+Status.Font = Enum.Font.GothamBold
+Status.LayoutOrder = 1
+Status.Parent = Content
+
+Instance.new("UICorner", Status).CornerRadius = UDim.new(0, 6)
+
+--========================================================
+-- BUTTON
+--========================================================
+
+local function makeButton(text, order)
+	local Button = Instance.new("TextButton")
+
+	Button.Size = UDim2.new(1, -4, 0, 36)
+	Button.BackgroundColor3 = Color3.fromRGB(47, 49, 61)
+	Button.Text = text .. " : OFF"
+	Button.TextColor3 = Color3.new(1, 1, 1)
+	Button.TextSize = 11
+	Button.Font = Enum.Font.GothamBold
+	Button.LayoutOrder = order
+	Button.Parent = Content
+
+	Instance.new("UICorner", Button).CornerRadius = UDim.new(0, 6)
+
+	return Button
+end
+
+local FlyButton = makeButton("✈️ Fly", 2)
+local SpeedButton = makeButton("🏃 Speed", 3)
+
+--========================================================
+-- SPEED SLIDER
+--========================================================
+
+local function makeSlider(title, minValue, maxValue, currentValue, order, callback)
+
+	local Frame = Instance.new("Frame")
+	Frame.Size = UDim2.new(1, -4, 0, 55)
+	Frame.BackgroundColor3 = Color3.fromRGB(47, 49, 61)
+	Frame.BorderSizePixel = 0
+	Frame.LayoutOrder = order
+	Frame.Parent = Content
+
+	Instance.new("UICorner", Frame).CornerRadius = UDim.new(0, 6)
+
+	local Label = Instance.new("TextLabel")
+	Label.Size = UDim2.new(1, -10, 0, 20)
+	Label.Position = UDim2.fromOffset(5, 2)
+	Label.BackgroundTransparency = 1
+	Label.Text = title .. "   " .. tostring(currentValue)
+	Label.TextColor3 = Color3.new(1, 1, 1)
+	Label.TextSize = 11
+	Label.Font = Enum.Font.GothamBold
+	Label.TextXAlignment = Enum.TextXAlignment.Left
+	Label.Parent = Frame
+
+	local Bar = Instance.new("Frame")
+	Bar.Size = UDim2.new(1, -18, 0, 8)
+	Bar.Position = UDim2.new(0, 9, 0, 34)
+	Bar.BackgroundColor3 = Color3.fromRGB(70, 70, 80)
+	Bar.BorderSizePixel = 0
+	Bar.Parent = Frame
+
+	Instance.new("UICorner", Bar).CornerRadius = UDim.new(1, 0)
+
+	local Fill = Instance.new("Frame")
+	Fill.Size = UDim2.new(
+		(currentValue - minValue) / (maxValue - minValue),
+		0,
+		1,
+		0
+	)
+	Fill.BackgroundColor3 = Color3.fromRGB(70, 150, 255)
+	Fill.BorderSizePixel = 0
+	Fill.Parent = Bar
+
+	Instance.new("UICorner", Fill).CornerRadius = UDim.new(1, 0)
+
+	local Knob = Instance.new("Frame")
+	Knob.Size = UDim2.fromOffset(16, 16)
+	Knob.AnchorPoint = Vector2.new(0.5, 0.5)
+	Knob.Position = UDim2.new(
+		(currentValue - minValue) / (maxValue - minValue),
+		0,
+		0.5,
+		0
+	)
+	Knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	Knob.BorderSizePixel = 0
+	Knob.Parent = Bar
+
+	Instance.new("UICorner", Knob).CornerRadius = UDim.new(1, 0)
+
+	local dragging = false
+
+	local function setValue(value)
+		value = math.clamp(value, minValue, maxValue)
+		value = math.floor(value)
+
+		local percent =
+			(value - minValue) / (maxValue - minValue)
+
+		Label.Text = title .. "   " .. tostring(value)
+
+		Fill.Size = UDim2.new(
+			percent,
+			0,
+			1,
+			0
+		)
+
+		Knob.Position = UDim2.new(
+			percent,
+			0,
+			0.5,
+			0
+		)
+
+		currentValue = value
+
+		callback(value)
+	end
+
+	local function updateFromInput(inputPosition)
+		local percent = math.clamp(
+			(inputPosition.X - Bar.AbsolutePosition.X)
+			/ Bar.AbsoluteSize.X,
+			0,
+			1
+		)
+
+		local value =
+			minValue
+			+ ((maxValue - minValue) * percent)
+
+		setValue(value)
+	end
+
+	Bar.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch
+			or input.UserInputType == Enum.UserInputType.MouseButton1 then
+
+			dragging = true
+			updateFromInput(input.Position)
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if not dragging then
+			return
+		end
+
+		if input.UserInputType == Enum.UserInputType.Touch
+			or input.UserInputType == Enum.UserInputType.MouseMovement then
+
+			updateFromInput(input.Position)
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch
+			or input.UserInputType == Enum.UserInputType.MouseButton1 then
+
+			dragging = false
+		end
+	end)
+
+	return Frame
+end
+
+local FlySlider = makeSlider(
+	"✈️ Fly Speed",
+	MIN_FLY_SPEED,
+	MAX_FLY_SPEED,
+	FLY_SPEED,
+	4,
+	function(value)
+		FLY_SPEED = value
+	end
+)
+
+local SpeedSlider = makeSlider(
+	"🏃 Speed",
+	MIN_SPEED,
+	MAX_SPEED,
+	TEST_SPEED,
+	5,
+	function(value)
+		TEST_SPEED = value
+
+		if State.Speed then
+			applySpeed()
+		end
+	end
+)
+
+local NoclipButton = makeButton("🧱 Noclip", 6)
+local ESPButton = makeButton("👁️ ESP", 7)
+local TargetButton = makeButton("🎯 Target", 8)
+local HealthButton = makeButton("❤️ Health", 9)
+
+--========================================================
+-- MOBILE FLY CONTROLS
+--========================================================
+
+local FlyControls = Instance.new("Frame")
+FlyControls.Size = UDim2.fromOffset(125, 100)
+FlyControls.Position = UDim2.new(1, -135, 1, -115)
+FlyControls.BackgroundTransparency = 1
+FlyControls.Visible = false
+FlyControls.Parent = Gui
+
+local UpButton = Instance.new("TextButton")
+UpButton.Size = UDim2.fromOffset(58, 42)
+UpButton.Position = UDim2.fromOffset(34, 0)
+UpButton.BackgroundColor3 = Color3.fromRGB(45, 165, 90)
+UpButton.Text = "▲"
+UpButton.TextColor3 = Color3.new(1, 1, 1)
+UpButton.TextSize = 20
+UpButton.Font = Enum.Font.GothamBold
+UpButton.Parent = FlyControls
+
+Instance.new("UICorner", UpButton).CornerRadius = UDim.new(0, 8)
+
+local DownButton = Instance.new("TextButton")
+DownButton.Size = UDim2.fromOffset(58, 42)
+DownButton.Position = UDim2.fromOffset(34, 50)
+DownButton.BackgroundColor3 = Color3.fromRGB(175, 70, 70)
+DownButton.Text = "▼"
+DownButton.TextColor3 = Color3.new(1, 1, 1)
+DownButton.TextSize = 20
+DownButton.Font = Enum.Font.GothamBold
+DownButton.Parent = FlyControls
+
+Instance.new("UICorner", DownButton).CornerRadius = UDim.new(0, 8)
+
+local function hold(button, callback)
+	button.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch
+			or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			callback(true)
+		end
+	end)
+
+	button.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch
+			or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			callback(false)
+		end
+	end)
+end
+
+hold(UpButton, function(v)
+	movingUp = v
+end)
+
+hold(DownButton, function(v)
+	movingDown = v
+end)
+
+--========================================================
+-- SPEED
+--========================================================
+
+local function applySpeed()
+	if Humanoid and Humanoid.Parent then
+		Humanoid.WalkSpeed = State.Speed
+			and TEST_SPEED
+			or NORMAL_SPEED
+	end
+end
+
+local function toggleSpeed()
+	State.Speed = not State.Speed
+	applySpeed()
+
+	SpeedButton.Text = State.Speed
+		and "🏃 Speed : ON"
+		or "🏃 Speed : OFF"
+
+	SpeedButton.BackgroundColor3 = State.Speed
+		and Color3.fromRGB(40, 165, 85)
+		or Color3.fromRGB(47, 49, 61)
+
+	Status.Text = State.Speed
+		and "🏃 Speed = " .. TEST_SPEED
+		or "🏃 Speed = " .. NORMAL_SPEED
+end
+
+SpeedButton.Activated:Connect(toggleSpeed)
+
+--========================================================
+-- NOCLIP
+--========================================================
+
+local function applyNoclip()
+	if not Character then
+		return
+	end
+
+	for _, object in ipairs(Character:GetDescendants()) do
+		if object:IsA("BasePart") then
+			object.CanCollide = not State.Noclip
+		end
+	end
+end
+
+NoclipButton.Activated:Connect(function()
+	State.Noclip = not State.Noclip
+
+	NoclipButton.Text = State.Noclip
+		and "🧱 Noclip : ON"
+		or "🧱 Noclip : OFF"
+
+	NoclipButton.BackgroundColor3 = State.Noclip
+		and Color3.fromRGB(40, 165, 85)
+		or Color3.fromRGB(47, 49, 61)
+
+	applyNoclip()
+
+	Status.Text = State.Noclip
+		and "🧱 Collision disabled"
+		or "🧱 Collision restored"
+end)
+
+RunService.Stepped:Connect(function()
+	if State.Noclip then
+		applyNoclip()
+	end
+end)
+
+--========================================================
+-- FLY
+--========================================================
+
+local function stopFly()
+	if flyConnection then
+		flyConnection:Disconnect()
+		flyConnection = nil
+	end
+
+	if flyVelocity then
+		flyVelocity:Destroy()
+		flyVelocity = nil
+	end
+
+	if flyAttachment then
+		flyAttachment:Destroy()
+		flyAttachment = nil
+	end
+
+	movingUp = false
+	movingDown = false
+	FlyControls.Visible = false
+
+	if Humanoid then
+		Humanoid.AutoRotate = true
+	end
+end
+
+local function startFly()
+	if not getCharacter() then
+		return
+	end
+
+	stopFly()
+
+	flyAttachment = Instance.new("Attachment")
+	flyAttachment.Parent = RootPart
+
+	flyVelocity = Instance.new("LinearVelocity")
+	flyVelocity.Attachment0 = flyAttachment
+	flyVelocity.RelativeTo = Enum.ActuatorRelativeTo.World
+	flyVelocity.MaxForce = math.huge
+	flyVelocity.VectorVelocity = Vector3.zero
+	flyVelocity.Parent = RootPart
+
+	Humanoid.AutoRotate = false
+	FlyControls.Visible = true
+
+	flyConnection = RunService.RenderStepped:Connect(function()
+		if not State.Fly or not RootPart or not RootPart.Parent then
+			return
+		end
+
+		local move = Humanoid.MoveDirection
+		local vertical = 0
+
+		if movingUp then
+			vertical += 1
+		end
+
+		if movingDown then
+			vertical -= 1
+		end
+
+		flyVelocity.VectorVelocity =
+			move * FLY_SPEED
+			+ Vector3.new(0, vertical * FLY_SPEED, 0)
+	end)
+
+	Status.Text = "✈️ Fly ON"
+end
+
+FlyButton.Activated:Connect(function()
+	State.Fly = not State.Fly
+
+	FlyButton.Text = State.Fly
+		and "✈️ Fly : ON"
+		or "✈️ Fly : OFF"
+
+	FlyButton.BackgroundColor3 = State.Fly
+		and Color3.fromRGB(40, 165, 85)
+		or Color3.fromRGB(47, 49, 61)
+
+	if State.Fly then
+		startFly()
+	else
+		stopFly()
+		Status.Text = "✈️ Fly OFF"
+	end
+end)
+
+--========================================================
+-- ESP
+--========================================================
+
+local function removeESP(player)
+	local objects = espObjects[player]
+
+	if objects then
+		for _, object in ipairs(objects) do
+			if object and object.Parent then
+				object:Destroy()
+			end
+		end
+	end
+
+	espObjects[player] = nil
+end
+
+local function addESP(player)
+	if player == LocalPlayer then
+		return
+	end
+
+	removeESP(player)
+
+	local char = player.Character
+	if not char then
+		return
+	end
+
+	local head = char:FindFirstChild("Head")
+	if not head then
+		return
+	end
+
+	local objects = {}
+
+	local highlight = Instance.new("Highlight")
+	highlight.Name = "StudioESP"
+	highlight.Adornee = char
+	highlight.FillColor = Color3.fromRGB(70, 150, 255)
+	highlight.FillTransparency = 0.75
+	highlight.OutlineColor = Color3.new(1, 1, 1)
+	highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	highlight.Parent = char
+
+	table.insert(objects, highlight)
+
+	local billboard = Instance.new("BillboardGui")
+	billboard.Size = UDim2.fromOffset(150, 32)
+	billboard.StudsOffset = Vector3.new(0, 3, 0)
+	billboard.AlwaysOnTop = true
+	billboard.Adornee = head
+	billboard.Parent = head
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.fromScale(1, 1)
+	label.BackgroundTransparency = 1
+	label.Text = player.DisplayName
+	label.TextColor3 = Color3.new(1, 1, 1)
+	label.TextStrokeTransparency = 0.2
+	label.TextSize = 11
+	label.Font = Enum.Font.GothamBold
+	label.Parent = billboard
+
+	table.insert(objects, billboard)
+
+	espObjects[player] = objects
+end
+
+local function enableESP()
+	for _, player in ipairs(Players:GetPlayers()) do
+		addESP(player)
+	end
+
+	Status.Text = "👁️ ESP ON"
+end
+
+local function disableESP()
+	for player in pairs(espObjects) do
+		removeESP(player)
+	end
+
+	Status.Text = "👁️ ESP OFF"
+end
+
+ESPButton.Activated:Connect(function()
+	State.ESP = not State.ESP
+
+	ESPButton.Text = State.ESP
+		and "👁️ ESP : ON"
+		or "👁️ ESP : OFF"
+
+	ESPButton.BackgroundColor3 = State.ESP
+		and Color3.fromRGB(40, 165, 85)
+		or Color3.fromRGB(47, 49, 61)
+
+	if State.ESP then
+		enableESP()
+	else
+		disableESP()
+	end
+end)
+
+--========================================================
+-- TARGET DEBUG
+--========================================================
+
+local function clearTarget()
+	if targetHighlight then
+		targetHighlight:Destroy()
+		targetHighlight = nil
+	end
+end
+
+local function findNearestPlayer()
+	if not RootPart then
+		return nil, nil
+	end
+
+	local nearest
+	local nearestDistance = math.huge
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer then
+			local char = player.Character
+			local targetRoot =
+				char and char:FindFirstChild("HumanoidRootPart")
+
+			if targetRoot then
+				local distance =
+					(targetRoot.Position - RootPart.Position).Magnitude
+
+				if distance < nearestDistance then
+					nearestDistance = distance
+					nearest = player
+				end
+			end
+		end
+	end
+
+	return nearest, nearestDistance
+end
+
+TargetButton.Activated:Connect(function()
+	State.Target = not State.Target
+
+	TargetButton.Text = State.Target
+		and "🎯 Target : ON"
+		or "🎯 Target : OFF"
+
+	TargetButton.BackgroundColor3 = State.Target
+		and Color3.fromRGB(40, 165, 85)
+		or Color3.fromRGB(47, 49, 61)
+
+	clearTarget()
+
+	if State.Target then
+		local target, distance = findNearestPlayer()
+
+		if target and target.Character then
+			targetHighlight = Instance.new("Highlight")
+			targetHighlight.Name = "StudioTarget"
+			targetHighlight.Adornee = target.Character
+			targetHighlight.FillColor = Color3.fromRGB(255, 190, 40)
+			targetHighlight.FillTransparency = 0.7
+			targetHighlight.OutlineColor = Color3.new(1, 1, 1)
+			targetHighlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+			targetHighlight.Parent = target.Character
+
+			Status.Text =
+				"🎯 "
+				.. target.DisplayName
+				.. " • "
+				.. math.floor(distance)
+				.. " studs"
+		else
+			Status.Text = "🎯 No target"
+		end
+	else
+		Status.Text = "🎯 Target OFF"
+	end
+end)
+
+--========================================================
+-- HEALTH DEBUG
+--========================================================
+
+local function updateHealth()
+	if not State.Health or not Humanoid then
+		return
+	end
+
+	Status.Text =
+		"❤️ "
+		.. math.floor(Humanoid.Health)
+		.. " / "
+		.. math.floor(Humanoid.MaxHealth)
+end
+
+local function setupHealth()
+	if healthConnection then
+		healthConnection:Disconnect()
+		healthConnection = nil
+	end
+
+	if State.Health and Humanoid then
+		healthConnection =
+			Humanoid.HealthChanged:Connect(updateHealth)
+
+		updateHealth()
+	end
+end
+
+HealthButton.Activated:Connect(function()
+	State.Health = not State.Health
+
+	HealthButton.Text = State.Health
+		and "❤️ Health : ON"
+		or "❤️ Health : OFF"
+
+	HealthButton.BackgroundColor3 = State.Health
+		and Color3.fromRGB(40, 165, 85)
+		or Color3.fromRGB(47, 49, 61)
+
+	setupHealth()
+
+	if not State.Health then
+		Status.Text = "❤️ Health OFF"
+	end
+end)
+
+--========================================================
+-- PLAYER EVENTS
+--========================================================
+
+local function setupPlayer(player)
+	if player == LocalPlayer then
+		return
+	end
+
+	player.CharacterAdded:Connect(function()
+		task.wait(0.3)
+
+		if State.ESP then
+			addESP(player)
+		end
+	end)
+end
+
+for _, player in ipairs(Players:GetPlayers()) do
+	setupPlayer(player)
+end
+
+Players.PlayerAdded:Connect(setupPlayer)
+
+Players.PlayerRemoving:Connect(function(player)
+	removeESP(player)
+end)
+
+--========================================================
+-- RESPAWN HANDLING
+--========================================================
+
+LocalPlayer.CharacterAdded:Connect(function(newCharacter)
+
+	task.wait(0.25)
+
+	Character = newCharacter
+	Humanoid = newCharacter:WaitForChild("Humanoid", 10)
+	RootPart = newCharacter:WaitForChild(
+		"HumanoidRootPart",
+		10
+	)
+
+	if not Humanoid or not RootPart then
+		return
+	end
+
+	if State.Speed then
+		applySpeed()
+	end
+
+	if State.Noclip then
+		applyNoclip()
+	end
+
+	if State.Fly then
+		task.wait(0.15)
+		startFly()
+	end
+
+	if State.Health then
+		setupHealth()
+	end
+
+	clearTarget()
+
+	if State.Target then
+		task.wait(0.2)
+
+		local target, distance = findNearestPlayer()
+
+		if target and target.Character then
+			targetHighlight = Instance.new("Highlight")
+			targetHighlight.Name = "StudioTarget"
+			targetHighlight.Adornee = target.Character
+			targetHighlight.FillColor =
+				Color3.fromRGB(255, 190, 40)
+			targetHighlight.FillTransparency = 0.7
+			targetHighlight.DepthMode =
+				Enum.HighlightDepthMode.AlwaysOnTop
+			targetHighlight.Parent = target.Character
+
+			Status.Text =
+				"🎯 "
+				.. target.DisplayName
+				.. " • "
+				.. math.floor(distance)
+				.. " studs"
+		end
+	end
+
+	Status.Text = State.Fly
+		and "✈️ Fly restored"
+		or "✓ Respawned"
+end)
+
+--========================================================
+-- MINIMIZE
+--========================================================
+
+local minimized = false
+
+local NormalSize = UDim2.fromOffset(225, 355)
+local MiniSize = UDim2.fromOffset(225, 38)
+
+Minimize.Activated:Connect(function()
+	minimized = not minimized
+
+	Content.Visible = not minimized
+
+	local tween = TweenService:Create(
+		Main,
+		TweenInfo.new(
+			0.18,
+			Enum.EasingStyle.Quad,
+			Enum.EasingDirection.Out
+		),
+		{
+			Size = minimized
+				and MiniSize
+				or NormalSize
+		}
+	)
+
+	tween:Play()
+
+	Minimize.Text = minimized and "+" or "—"
+end)
+
+--========================================================
+-- CLOSE / REOPEN
+--========================================================
+
+local Reopen = Instance.new("TextButton")
+Reopen.Size = UDim2.fromOffset(48, 48)
+Reopen.Position = UDim2.new(0, 10, 0.5, -24)
+Reopen.BackgroundColor3 = Color3.fromRGB(34, 43, 65)
+Reopen.Text = "🛠"
+Reopen.TextSize = 20
+Reopen.TextColor3 = Color3.new(1, 1, 1)
+Reopen.Font = Enum.Font.GothamBold
+Reopen.Parent = Gui
+
+Instance.new("UICorner", Reopen).CornerRadius = UDim.new(1, 0)
+
+Close.Activated:Connect(function()
+	Main.Visible = false
+	FlyControls.Visible = false
+end)
+
+Reopen.Activated:Connect(function()
+	Main.Visible = not Main.Visible
+
+	if Main.Visible then
+		FlyControls.Visible = State.Fly
+	else
+		FlyControls.Visible = false
+	end
+end)
+
+--========================================================
+-- CLEANUP
+--========================================================
+
+script.Destroying:Connect(function()
+
+	State.Fly = false
+
+	stopFly()
+
+	if healthConnection then
+		healthConnection:Disconnect()
+	end
+
+	for player in pairs(espObjects) do
+		removeESP(player)
+	end
+
+	clearTarget()
+
+	if Gui then
+		Gui:Destroy()
+	end
+end)
+
+print("========================================")
+print("Mobile Studio Test Controller Loaded")
+print("Fly / Speed / Noclip / ESP / Target / Health")
+print("Drag sliders enabled")
+print("Respawn handling enabled")
+print("========================================")
