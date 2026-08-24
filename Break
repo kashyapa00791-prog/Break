@@ -1,5 +1,5 @@
 --========================================================
--- MOBILE STUDIO TEST CONTROLLER
+-- MOBILE STUDIO TEST CONTROLLER (OPTIMIZED)
 -- LocalScript
 -- Put in StarterPlayer > StarterPlayerScripts
 --========================================================
@@ -53,6 +53,27 @@ local movingDown = false
 local espObjects = {}
 local targetHighlight
 local healthConnection
+local sliderConnections = {}
+
+--========================================================
+-- HELPER FUNCTIONS
+--========================================================
+
+local function isValidCharacter()
+	return Character ~= nil 
+		and Humanoid ~= nil 
+		and RootPart ~= nil 
+		and Character.Parent ~= nil 
+		and Humanoid.Parent ~= nil 
+		and RootPart.Parent ~= nil
+end
+
+local function safeCall(func, ...)
+	local success, err = pcall(func, ...)
+	if not success then
+		warn("Mobile Studio Error: ", err)
+	end
+end
 
 --========================================================
 -- CHARACTER SETUP
@@ -67,13 +88,13 @@ local function getCharacter()
 	Humanoid = Character:FindFirstChildOfClass("Humanoid")
 	RootPart = Character:FindFirstChild("HumanoidRootPart")
 
-	return Humanoid ~= nil and RootPart ~= nil
+	return isValidCharacter()
 end
 
 getCharacter()
 
 --========================================================
--- GUI
+-- GUI SETUP
 --========================================================
 
 local Gui = Instance.new("ScreenGui")
@@ -185,7 +206,7 @@ Status.Parent = Content
 Instance.new("UICorner", Status).CornerRadius = UDim.new(0, 6)
 
 --========================================================
--- BUTTON
+-- BUTTON FACTORY
 --========================================================
 
 local function makeButton(text, order)
@@ -209,11 +230,10 @@ local FlyButton = makeButton("✈️ Fly", 2)
 local SpeedButton = makeButton("🏃 Speed", 3)
 
 --========================================================
--- SPEED SLIDER
+-- IMPROVED SLIDER SYSTEM
 --========================================================
 
 local function makeSlider(title, minValue, maxValue, currentValue, order, callback)
-
 	local Frame = Instance.new("Frame")
 	Frame.Size = UDim2.new(1, -4, 0, 55)
 	Frame.BackgroundColor3 = Color3.fromRGB(47, 49, 61)
@@ -272,79 +292,67 @@ local function makeSlider(title, minValue, maxValue, currentValue, order, callba
 	Instance.new("UICorner", Knob).CornerRadius = UDim.new(1, 0)
 
 	local dragging = false
+	local activeConnection = nil
 
 	local function setValue(value)
 		value = math.clamp(value, minValue, maxValue)
 		value = math.floor(value)
 
-		local percent =
-			(value - minValue) / (maxValue - minValue)
+		local percent = (value - minValue) / (maxValue - minValue)
 
 		Label.Text = title .. "   " .. tostring(value)
-
-		Fill.Size = UDim2.new(
-			percent,
-			0,
-			1,
-			0
-		)
-
-		Knob.Position = UDim2.new(
-			percent,
-			0,
-			0.5,
-			0
-		)
+		Fill.Size = UDim2.new(percent, 0, 1, 0)
+		Knob.Position = UDim2.new(percent, 0, 0.5, 0)
 
 		currentValue = value
-
 		callback(value)
 	end
 
 	local function updateFromInput(inputPosition)
 		local percent = math.clamp(
-			(inputPosition.X - Bar.AbsolutePosition.X)
-			/ Bar.AbsoluteSize.X,
+			(inputPosition.X - Bar.AbsolutePosition.X) / Bar.AbsoluteSize.X,
 			0,
 			1
 		)
-
-		local value =
-			minValue
-			+ ((maxValue - minValue) * percent)
-
+		local value = minValue + ((maxValue - minValue) * percent)
 		setValue(value)
 	end
 
-	Bar.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.Touch
-			or input.UserInputType == Enum.UserInputType.MouseButton1 then
+	local function stopDragging()
+		dragging = false
+		if activeConnection then
+			activeConnection:Disconnect()
+			activeConnection = nil
+		end
+	end
 
+	Bar.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch 
+			or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			
 			dragging = true
 			updateFromInput(input.Position)
-		end
-	end)
-
-	UserInputService.InputChanged:Connect(function(input)
-		if not dragging then
-			return
-		end
-
-		if input.UserInputType == Enum.UserInputType.Touch
-			or input.UserInputType == Enum.UserInputType.MouseMovement then
-
-			updateFromInput(input.Position)
+			
+			-- Create connection only while dragging
+			activeConnection = UserInputService.InputChanged:Connect(function(input)
+				if dragging and (input.UserInputType == Enum.UserInputType.Touch 
+					or input.UserInputType == Enum.UserInputType.MouseMovement) then
+					updateFromInput(input.Position)
+				end
+			end)
 		end
 	end)
 
 	UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.Touch
+		if input.UserInputType == Enum.UserInputType.Touch 
 			or input.UserInputType == Enum.UserInputType.MouseButton1 then
-
-			dragging = false
+			stopDragging()
 		end
 	end)
 
+	-- Store connection for cleanup
+	table.insert(sliderConnections, Frame)
+	
 	return Frame
 end
 
@@ -367,7 +375,6 @@ local SpeedSlider = makeSlider(
 	5,
 	function(value)
 		TEST_SPEED = value
-
 		if State.Speed then
 			applySpeed()
 		end
@@ -416,14 +423,14 @@ Instance.new("UICorner", DownButton).CornerRadius = UDim.new(0, 8)
 
 local function hold(button, callback)
 	button.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.Touch
+		if input.UserInputType == Enum.UserInputType.Touch 
 			or input.UserInputType == Enum.UserInputType.MouseButton1 then
 			callback(true)
 		end
 	end)
 
 	button.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.Touch
+		if input.UserInputType == Enum.UserInputType.Touch 
 			or input.UserInputType == Enum.UserInputType.MouseButton1 then
 			callback(false)
 		end
@@ -439,14 +446,12 @@ hold(DownButton, function(v)
 end)
 
 --========================================================
--- SPEED
+-- SPEED SYSTEM
 --========================================================
 
 local function applySpeed()
-	if Humanoid and Humanoid.Parent then
-		Humanoid.WalkSpeed = State.Speed
-			and TEST_SPEED
-			or NORMAL_SPEED
+	if isValidCharacter() then
+		Humanoid.WalkSpeed = State.Speed and TEST_SPEED or NORMAL_SPEED
 	end
 end
 
@@ -454,30 +459,25 @@ local function toggleSpeed()
 	State.Speed = not State.Speed
 	applySpeed()
 
-	SpeedButton.Text = State.Speed
-		and "🏃 Speed : ON"
-		or "🏃 Speed : OFF"
-
-	SpeedButton.BackgroundColor3 = State.Speed
-		and Color3.fromRGB(40, 165, 85)
+	SpeedButton.Text = State.Speed and "🏃 Speed : ON" or "🏃 Speed : OFF"
+	SpeedButton.BackgroundColor3 = State.Speed 
+		and Color3.fromRGB(40, 165, 85) 
 		or Color3.fromRGB(47, 49, 61)
 
-	Status.Text = State.Speed
-		and "🏃 Speed = " .. TEST_SPEED
+	Status.Text = State.Speed 
+		and "🏃 Speed = " .. TEST_SPEED 
 		or "🏃 Speed = " .. NORMAL_SPEED
 end
 
 SpeedButton.Activated:Connect(toggleSpeed)
 
 --========================================================
--- NOCLIP
+-- NOCLIP SYSTEM (OPTIMIZED)
 --========================================================
 
 local function applyNoclip()
-	if not Character then
-		return
-	end
-
+	if not isValidCharacter() then return end
+	
 	for _, object in ipairs(Character:GetDescendants()) do
 		if object:IsA("BasePart") then
 			object.CanCollide = not State.Noclip
@@ -488,29 +488,30 @@ end
 NoclipButton.Activated:Connect(function()
 	State.Noclip = not State.Noclip
 
-	NoclipButton.Text = State.Noclip
-		and "🧱 Noclip : ON"
-		or "🧱 Noclip : OFF"
-
-	NoclipButton.BackgroundColor3 = State.Noclip
-		and Color3.fromRGB(40, 165, 85)
+	NoclipButton.Text = State.Noclip and "🧱 Noclip : ON" or "🧱 Noclip : OFF"
+	NoclipButton.BackgroundColor3 = State.Noclip 
+		and Color3.fromRGB(40, 165, 85) 
 		or Color3.fromRGB(47, 49, 61)
 
 	applyNoclip()
 
-	Status.Text = State.Noclip
-		and "🧱 Collision disabled"
+	Status.Text = State.Noclip 
+		and "🧱 Collision disabled" 
 		or "🧱 Collision restored"
 end)
 
-RunService.Stepped:Connect(function()
-	if State.Noclip then
-		applyNoclip()
+-- Apply noclip periodically instead of every frame
+task.spawn(function()
+	while true do
+		if State.Noclip then
+			applyNoclip()
+		end
+		task.wait(0.5) -- Check every 0.5 seconds
 	end
 end)
 
 --========================================================
--- FLY
+-- FLY SYSTEM
 --========================================================
 
 local function stopFly()
@@ -539,9 +540,7 @@ local function stopFly()
 end
 
 local function startFly()
-	if not getCharacter() then
-		return
-	end
+	if not getCharacter() then return end
 
 	stopFly()
 
@@ -559,24 +558,15 @@ local function startFly()
 	FlyControls.Visible = true
 
 	flyConnection = RunService.RenderStepped:Connect(function()
-		if not State.Fly or not RootPart or not RootPart.Parent then
-			return
-		end
+		if not State.Fly or not isValidCharacter() then return end
 
 		local move = Humanoid.MoveDirection
 		local vertical = 0
 
-		if movingUp then
-			vertical += 1
-		end
+		if movingUp then vertical += 1 end
+		if movingDown then vertical -= 1 end
 
-		if movingDown then
-			vertical -= 1
-		end
-
-		flyVelocity.VectorVelocity =
-			move * FLY_SPEED
-			+ Vector3.new(0, vertical * FLY_SPEED, 0)
+		flyVelocity.VectorVelocity = move * FLY_SPEED + Vector3.new(0, vertical * FLY_SPEED, 0)
 	end)
 
 	Status.Text = "✈️ Fly ON"
@@ -585,12 +575,9 @@ end
 FlyButton.Activated:Connect(function()
 	State.Fly = not State.Fly
 
-	FlyButton.Text = State.Fly
-		and "✈️ Fly : ON"
-		or "✈️ Fly : OFF"
-
-	FlyButton.BackgroundColor3 = State.Fly
-		and Color3.fromRGB(40, 165, 85)
+	FlyButton.Text = State.Fly and "✈️ Fly : ON" or "✈️ Fly : OFF"
+	FlyButton.BackgroundColor3 = State.Fly 
+		and Color3.fromRGB(40, 165, 85) 
 		or Color3.fromRGB(47, 49, 61)
 
 	if State.Fly then
@@ -602,7 +589,7 @@ FlyButton.Activated:Connect(function()
 end)
 
 --========================================================
--- ESP
+-- ESP SYSTEM
 --========================================================
 
 local function removeESP(player)
@@ -620,21 +607,15 @@ local function removeESP(player)
 end
 
 local function addESP(player)
-	if player == LocalPlayer then
-		return
-	end
+	if player == LocalPlayer then return end
 
 	removeESP(player)
 
 	local char = player.Character
-	if not char then
-		return
-	end
+	if not char then return end
 
 	local head = char:FindFirstChild("Head")
-	if not head then
-		return
-	end
+	if not head then return end
 
 	local objects = {}
 
@@ -675,7 +656,6 @@ local function enableESP()
 	for _, player in ipairs(Players:GetPlayers()) do
 		addESP(player)
 	end
-
 	Status.Text = "👁️ ESP ON"
 end
 
@@ -683,19 +663,15 @@ local function disableESP()
 	for player in pairs(espObjects) do
 		removeESP(player)
 	end
-
 	Status.Text = "👁️ ESP OFF"
 end
 
 ESPButton.Activated:Connect(function()
 	State.ESP = not State.ESP
 
-	ESPButton.Text = State.ESP
-		and "👁️ ESP : ON"
-		or "👁️ ESP : OFF"
-
-	ESPButton.BackgroundColor3 = State.ESP
-		and Color3.fromRGB(40, 165, 85)
+	ESPButton.Text = State.ESP and "👁️ ESP : ON" or "👁️ ESP : OFF"
+	ESPButton.BackgroundColor3 = State.ESP 
+		and Color3.fromRGB(40, 165, 85) 
 		or Color3.fromRGB(47, 49, 61)
 
 	if State.ESP then
@@ -706,7 +682,7 @@ ESPButton.Activated:Connect(function()
 end)
 
 --========================================================
--- TARGET DEBUG
+-- TARGET DEBUG SYSTEM
 --========================================================
 
 local function clearTarget()
@@ -717,9 +693,7 @@ local function clearTarget()
 end
 
 local function findNearestPlayer()
-	if not RootPart then
-		return nil, nil
-	end
+	if not isValidCharacter() then return nil, nil end
 
 	local nearest
 	local nearestDistance = math.huge
@@ -727,13 +701,10 @@ local function findNearestPlayer()
 	for _, player in ipairs(Players:GetPlayers()) do
 		if player ~= LocalPlayer then
 			local char = player.Character
-			local targetRoot =
-				char and char:FindFirstChild("HumanoidRootPart")
+			local targetRoot = char and char:FindFirstChild("HumanoidRootPart")
 
 			if targetRoot then
-				local distance =
-					(targetRoot.Position - RootPart.Position).Magnitude
-
+				local distance = (targetRoot.Position - RootPart.Position).Magnitude
 				if distance < nearestDistance then
 					nearestDistance = distance
 					nearest = player
@@ -745,60 +716,61 @@ local function findNearestPlayer()
 	return nearest, nearestDistance
 end
 
+local function updateTarget()
+	if not State.Target then return end
+	
+	clearTarget()
+	
+	local target, distance = findNearestPlayer()
+	
+	if target and target.Character then
+		targetHighlight = Instance.new("Highlight")
+		targetHighlight.Name = "StudioTarget"
+		targetHighlight.Adornee = target.Character
+		targetHighlight.FillColor = Color3.fromRGB(255, 190, 40)
+		targetHighlight.FillTransparency = 0.7
+		targetHighlight.OutlineColor = Color3.new(1, 1, 1)
+		targetHighlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+		targetHighlight.Parent = target.Character
+
+		Status.Text = "🎯 " .. target.DisplayName .. " • " .. math.floor(distance) .. " studs"
+	else
+		Status.Text = "🎯 No target"
+	end
+end
+
 TargetButton.Activated:Connect(function()
 	State.Target = not State.Target
 
-	TargetButton.Text = State.Target
-		and "🎯 Target : ON"
-		or "🎯 Target : OFF"
-
-	TargetButton.BackgroundColor3 = State.Target
-		and Color3.fromRGB(40, 165, 85)
+	TargetButton.Text = State.Target and "🎯 Target : ON" or "🎯 Target : OFF"
+	TargetButton.BackgroundColor3 = State.Target 
+		and Color3.fromRGB(40, 165, 85) 
 		or Color3.fromRGB(47, 49, 61)
 
-	clearTarget()
-
 	if State.Target then
-		local target, distance = findNearestPlayer()
-
-		if target and target.Character then
-			targetHighlight = Instance.new("Highlight")
-			targetHighlight.Name = "StudioTarget"
-			targetHighlight.Adornee = target.Character
-			targetHighlight.FillColor = Color3.fromRGB(255, 190, 40)
-			targetHighlight.FillTransparency = 0.7
-			targetHighlight.OutlineColor = Color3.new(1, 1, 1)
-			targetHighlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-			targetHighlight.Parent = target.Character
-
-			Status.Text =
-				"🎯 "
-				.. target.DisplayName
-				.. " • "
-				.. math.floor(distance)
-				.. " studs"
-		else
-			Status.Text = "🎯 No target"
-		end
+		updateTarget()
+		
+		-- Update target periodically
+		task.spawn(function()
+			while State.Target do
+				task.wait(1)
+				updateTarget()
+			end
+		end)
 	else
+		clearTarget()
 		Status.Text = "🎯 Target OFF"
 	end
 end)
 
 --========================================================
--- HEALTH DEBUG
+-- HEALTH DEBUG SYSTEM
 --========================================================
 
 local function updateHealth()
-	if not State.Health or not Humanoid then
-		return
-	end
+	if not State.Health or not Humanoid then return end
 
-	Status.Text =
-		"❤️ "
-		.. math.floor(Humanoid.Health)
-		.. " / "
-		.. math.floor(Humanoid.MaxHealth)
+	Status.Text = "❤️ " .. math.floor(Humanoid.Health) .. " / " .. math.floor(Humanoid.MaxHealth)
 end
 
 local function setupHealth()
@@ -808,9 +780,7 @@ local function setupHealth()
 	end
 
 	if State.Health and Humanoid then
-		healthConnection =
-			Humanoid.HealthChanged:Connect(updateHealth)
-
+		healthConnection = Humanoid.HealthChanged:Connect(updateHealth)
 		updateHealth()
 	end
 end
@@ -818,12 +788,9 @@ end
 HealthButton.Activated:Connect(function()
 	State.Health = not State.Health
 
-	HealthButton.Text = State.Health
-		and "❤️ Health : ON"
-		or "❤️ Health : OFF"
-
-	HealthButton.BackgroundColor3 = State.Health
-		and Color3.fromRGB(40, 165, 85)
+	HealthButton.Text = State.Health and "❤️ Health : ON" or "❤️ Health : OFF"
+	HealthButton.BackgroundColor3 = State.Health 
+		and Color3.fromRGB(40, 165, 85) 
 		or Color3.fromRGB(47, 49, 61)
 
 	setupHealth()
@@ -838,13 +805,10 @@ end)
 --========================================================
 
 local function setupPlayer(player)
-	if player == LocalPlayer then
-		return
-	end
+	if player == LocalPlayer then return end
 
 	player.CharacterAdded:Connect(function()
 		task.wait(0.3)
-
 		if State.ESP then
 			addESP(player)
 		end
@@ -866,19 +830,19 @@ end)
 --========================================================
 
 LocalPlayer.CharacterAdded:Connect(function(newCharacter)
-
+	-- Clean up old fly state
+	if flyConnection then
+		flyConnection:Disconnect()
+		flyConnection = nil
+	end
+	
 	task.wait(0.25)
 
 	Character = newCharacter
 	Humanoid = newCharacter:WaitForChild("Humanoid", 10)
-	RootPart = newCharacter:WaitForChild(
-		"HumanoidRootPart",
-		10
-	)
+	RootPart = newCharacter:WaitForChild("HumanoidRootPart", 10)
 
-	if not Humanoid or not RootPart then
-		return
-	end
+	if not isValidCharacter() then return end
 
 	if State.Speed then
 		applySpeed()
@@ -897,36 +861,12 @@ LocalPlayer.CharacterAdded:Connect(function(newCharacter)
 		setupHealth()
 	end
 
-	clearTarget()
-
 	if State.Target then
 		task.wait(0.2)
-
-		local target, distance = findNearestPlayer()
-
-		if target and target.Character then
-			targetHighlight = Instance.new("Highlight")
-			targetHighlight.Name = "StudioTarget"
-			targetHighlight.Adornee = target.Character
-			targetHighlight.FillColor =
-				Color3.fromRGB(255, 190, 40)
-			targetHighlight.FillTransparency = 0.7
-			targetHighlight.DepthMode =
-				Enum.HighlightDepthMode.AlwaysOnTop
-			targetHighlight.Parent = target.Character
-
-			Status.Text =
-				"🎯 "
-				.. target.DisplayName
-				.. " • "
-				.. math.floor(distance)
-				.. " studs"
-		end
+		updateTarget()
 	end
 
-	Status.Text = State.Fly
-		and "✈️ Fly restored"
-		or "✓ Respawned"
+	Status.Text = State.Fly and "✈️ Fly restored" or "✓ Respawned"
 end)
 
 --========================================================
@@ -945,20 +885,11 @@ Minimize.Activated:Connect(function()
 
 	local tween = TweenService:Create(
 		Main,
-		TweenInfo.new(
-			0.18,
-			Enum.EasingStyle.Quad,
-			Enum.EasingDirection.Out
-		),
-		{
-			Size = minimized
-				and MiniSize
-				or NormalSize
-		}
+		TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+		{ Size = minimized and MiniSize or NormalSize }
 	)
 
 	tween:Play()
-
 	Minimize.Text = minimized and "+" or "—"
 end)
 
@@ -998,8 +929,9 @@ end)
 --========================================================
 
 script.Destroying:Connect(function()
-
 	State.Fly = false
+	State.Target = false
+	State.ESP = false
 
 	stopFly()
 
@@ -1013,6 +945,13 @@ script.Destroying:Connect(function()
 
 	clearTarget()
 
+	-- Clean up slider connections
+	for _, frame in ipairs(sliderConnections) do
+		if frame and frame.Parent then
+			frame:Destroy()
+		end
+	end
+
 	if Gui then
 		Gui:Destroy()
 	end
@@ -1023,4 +962,5 @@ print("Mobile Studio Test Controller Loaded")
 print("Fly / Speed / Noclip / ESP / Target / Health")
 print("Drag sliders enabled")
 print("Respawn handling enabled")
+print("All optimizations applied")
 print("========================================")
