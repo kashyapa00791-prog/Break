@@ -155,10 +155,13 @@ ScreenGui.Parent         = PlayerGui
 ------------------------------------------------------------------------
 -- SHADOW  (must be behind Main — explicit ZIndex)
 ------------------------------------------------------------------------
+-- Mobile-safe size: 200×340 (roughly 55% of a 360px-wide phone screen)
+local WIN_W, WIN_H = 200, 340
+
 local Shadow = Instance.new("Frame", ScreenGui)
 Shadow.Name              = "Shadow"
-Shadow.Size              = UDim2.fromOffset(258, 430)
-Shadow.Position          = UDim2.new(0.5,-129, 0.5,-215)
+Shadow.Size              = UDim2.fromOffset(WIN_W+8, WIN_H+10)
+Shadow.Position          = UDim2.new(0, 6, 0, 36)   -- top-left default, draggable
 Shadow.BackgroundColor3  = Color3.new(0,0,0)
 Shadow.BackgroundTransparency = 0.60
 Shadow.BorderSizePixel   = 0
@@ -170,8 +173,8 @@ Instance.new("UICorner", Shadow).CornerRadius = UDim.new(0,14)
 ------------------------------------------------------------------------
 local Main = Instance.new("Frame", ScreenGui)
 Main.Name            = "Main"
-Main.Size            = UDim2.fromOffset(250, 420)
-Main.Position        = UDim2.new(0.5,-125, 0.5,-210)
+Main.Size            = UDim2.fromOffset(WIN_W, WIN_H)
+Main.Position        = UDim2.new(0, 10, 0, 40)   -- top-left; user can drag
 Main.BackgroundColor3= Color3.fromRGB(14,16,24)
 Main.BorderSizePixel = 0
 Main.ZIndex          = 2
@@ -207,15 +210,15 @@ Title.Position           = UDim2.fromOffset(10,0)
 Title.BackgroundTransparency = 1
 Title.Text               = "🛠 Studio Pro v2.1"
 Title.TextColor3         = Color3.new(1,1,1)
-Title.TextSize           = 13
+Title.TextSize           = 11
 Title.Font               = Enum.Font.GothamBold
 Title.TextXAlignment     = Enum.TextXAlignment.Left
 Title.ZIndex             = 4
 
 local function makeHeaderBtn(txt, offsetX, col)
     local b = Instance.new("TextButton", Header)
-    b.Size            = UDim2.fromOffset(27,27)
-    b.Position        = UDim2.new(1, offsetX, 0, 7)
+    b.Size            = UDim2.fromOffset(24,24)
+    b.Position        = UDim2.new(1, offsetX, 0, 9)
     b.BackgroundColor3= col
     b.Text            = txt
     b.TextColor3      = Color3.new(1,1,1)
@@ -226,8 +229,8 @@ local function makeHeaderBtn(txt, offsetX, col)
     return b
 end
 
-local MinBtn   = makeHeaderBtn("—", -60, Color3.fromRGB(205,165,50))
-local CloseBtn = makeHeaderBtn("×", -30, Color3.fromRGB(200,55,55))
+local MinBtn   = makeHeaderBtn("—", -54, Color3.fromRGB(205,165,50))
+local CloseBtn = makeHeaderBtn("×", -27, Color3.fromRGB(200,55,55))
 
 ------------------------------------------------------------------------
 -- STATUS BAR
@@ -357,11 +360,11 @@ end
 ------------------------------------------------------------------------
 local function makeSep(panel, text, order)
     local lbl = Instance.new("TextLabel", panel)
-    lbl.Size               = UDim2.new(1,-4,0,20)
+    lbl.Size               = UDim2.new(1,-4,0,18)
     lbl.BackgroundColor3   = Color3.fromRGB(22,28,45)
     lbl.Text               = text
     lbl.TextColor3         = Color3.fromRGB(100,160,255)
-    lbl.TextSize           = 10
+    lbl.TextSize           = 9
     lbl.Font               = Enum.Font.GothamBold
     lbl.LayoutOrder        = order
     lbl.ZIndex             = 4
@@ -377,11 +380,11 @@ local function makeToggle(panel, icon, label, order, onToggle)
     local active = false
 
     local row = Instance.new("TextButton", panel)
-    row.Size            = UDim2.new(1,-4,0,36)
+    row.Size            = UDim2.new(1,-4,0,30)
     row.BackgroundColor3= COLOR_OFF
     row.Text            = icon .. " " .. label .. " : OFF"
     row.TextColor3      = Color3.new(1,1,1)
-    row.TextSize        = 11
+    row.TextSize        = 10
     row.Font            = Enum.Font.GothamBold
     row.LayoutOrder     = order
     row.ZIndex          = 4
@@ -410,11 +413,11 @@ end
 
 local function makeActionBtn(panel, icon, label, order, cb)
     local b = Instance.new("TextButton", panel)
-    b.Size            = UDim2.new(1,-4,0,34)
+    b.Size            = UDim2.new(1,-4,0,28)
     b.BackgroundColor3= Color3.fromRGB(50,80,180)
     b.Text            = icon .. " " .. label
     b.TextColor3      = Color3.new(1,1,1)
-    b.TextSize        = 11
+    b.TextSize        = 10
     b.Font            = Enum.Font.GothamBold
     b.LayoutOrder     = order
     b.ZIndex          = 4
@@ -448,7 +451,7 @@ end)
 
 local function makeSlider(panel, title, minV, maxV, cur, order, cb)
     local Frame = Instance.new("Frame", panel)
-    Frame.Size            = UDim2.new(1,-4,0,56)
+    Frame.Size            = UDim2.new(1,-4,0,46)
     Frame.BackgroundColor3= Color3.fromRGB(30,34,50)
     Frame.BorderSizePixel = 0
     Frame.LayoutOrder     = order
@@ -1343,24 +1346,86 @@ end
 -- MINIMIZE / CLOSE / REOPEN
 ------------------------------------------------------------------------
 local minimized = false
-local FULL_SIZE = UDim2.fromOffset(250,420)
-local MINI_SIZE = UDim2.fromOffset(250,42)
+local FULL_SIZE = UDim2.fromOffset(WIN_W, WIN_H)
+local MINI_SIZE = UDim2.fromOffset(WIN_W, 42)
 
+------------------------------------------------------------------------
+-- DRAG  (touch-drag the header to move window anywhere on screen)
+------------------------------------------------------------------------
+do
+    local dragging    = false
+    local dragStartPos= Vector2.new(0,0)
+    local winStartPos = Vector2.new(0,0)
+
+    local function onDragBegan(input)
+        if input.UserInputType == Enum.UserInputType.Touch
+        or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging     = true
+            dragStartPos = Vector2.new(input.Position.X, input.Position.Y)
+            winStartPos  = Vector2.new(
+                Main.Position.X.Offset,
+                Main.Position.Y.Offset
+            )
+        end
+    end
+
+    local function onDragChanged(input)
+        if not dragging then return end
+        if input.UserInputType ~= Enum.UserInputType.Touch
+        and input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+
+        local delta = Vector2.new(
+            input.Position.X - dragStartPos.X,
+            input.Position.Y - dragStartPos.Y
+        )
+        local newX = math.clamp(winStartPos.X + delta.X, 0,
+            Main.Parent.AbsoluteSize.X - WIN_W)
+        local newY = math.clamp(winStartPos.Y + delta.Y, 0,
+            Main.Parent.AbsoluteSize.Y - 42)
+
+        local pos = UDim2.new(0, newX, 0, newY)
+        Main.Position   = pos
+        Shadow.Position = UDim2.new(0, newX - 4, 0, newY - 4)
+    end
+
+    local function onDragEnded(input)
+        if input.UserInputType == Enum.UserInputType.Touch
+        or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = false
+        end
+    end
+
+    Header.InputBegan:Connect(onDragBegan)
+    UserInputService.InputChanged:Connect(onDragChanged)
+    UserInputService.InputEnded:Connect(onDragEnded)
+end
+
+------------------------------------------------------------------------
+-- MINIMIZE
+------------------------------------------------------------------------
 MinBtn.Activated:Connect(function()
     minimized = not minimized
     ContentArea.Visible = not minimized
     TabBar.Visible      = not minimized
     StatusBar.Visible   = not minimized
+
+    -- Also hide shadow bottom when minimized
+    local targetH = minimized and 42 or WIN_H
     TweenService:Create(Main,
         TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
         { Size = minimized and MINI_SIZE or FULL_SIZE }
     ):Play()
+    TweenService:Create(Shadow,
+        TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        { Size = UDim2.fromOffset(WIN_W+8, targetH+10) }
+    ):Play()
+
     MinBtn.Text = minimized and "+" or "—"
 end)
 
 local ReopenBtn = Instance.new("TextButton", ScreenGui)
-ReopenBtn.Size            = UDim2.fromOffset(44,44)
-ReopenBtn.Position        = UDim2.new(0,10, 0.5,-22)
+ReopenBtn.Size            = UDim2.fromOffset(40,40)
+ReopenBtn.Position        = UDim2.new(0,8, 1,-56)   -- bottom-left, above safe area
 ReopenBtn.BackgroundColor3= Color3.fromRGB(22,32,60)
 ReopenBtn.Text            = "🛠"
 ReopenBtn.TextSize        = 20
