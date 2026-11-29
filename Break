@@ -1343,110 +1343,126 @@ if LocalPlayer.Character then
 end
 
 ------------------------------------------------------------------------
--- MINIMIZE / CLOSE / REOPEN
+-- MINIMIZE / CLOSE / REOPEN / DRAG
 ------------------------------------------------------------------------
 local minimized = false
 local FULL_SIZE = UDim2.fromOffset(WIN_W, WIN_H)
 local MINI_SIZE = UDim2.fromOffset(WIN_W, 42)
 
-------------------------------------------------------------------------
--- DRAG  (touch-drag the header to move window anywhere on screen)
-------------------------------------------------------------------------
+-- ── DRAG via Header ──────────────────────────────────────────────────
+-- Uses GuiObject.InputBegan on Header (not UserInputService) so it does
+-- NOT conflict with the global slider InputChanged connection.
 do
-    local dragging    = false
-    local dragStartPos= Vector2.new(0,0)
-    local winStartPos = Vector2.new(0,0)
+    local dragActive  = false
+    local startInputX = 0
+    local startInputY = 0
+    local startWinX   = 0
+    local startWinY   = 0
 
-    local function onDragBegan(input)
-        if input.UserInputType == Enum.UserInputType.Touch
-        or input.UserInputType == Enum.UserInputType.MouseButton1 then
-            dragging     = true
-            dragStartPos = Vector2.new(input.Position.X, input.Position.Y)
-            winStartPos  = Vector2.new(
-                Main.Position.X.Offset,
-                Main.Position.Y.Offset
-            )
+    -- Begin drag when finger touches header
+    Header.InputBegan:Connect(function(inp)
+        if inp.UserInputType ~= Enum.UserInputType.Touch
+        and inp.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+
+        -- Don't start drag when tapping minimize or close
+        if inp.Position.X > (Header.AbsolutePosition.X + Header.AbsoluteSize.X - 70) then
+            return
         end
-    end
 
-    local function onDragChanged(input)
-        if not dragging then return end
-        if input.UserInputType ~= Enum.UserInputType.Touch
-        and input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+        dragActive  = true
+        startInputX = inp.Position.X
+        startInputY = inp.Position.Y
+        startWinX   = Main.Position.X.Offset
+        startWinY   = Main.Position.Y.Offset
+    end)
 
-        local delta = Vector2.new(
-            input.Position.X - dragStartPos.X,
-            input.Position.Y - dragStartPos.Y
-        )
-        local newX = math.clamp(winStartPos.X + delta.X, 0,
-            Main.Parent.AbsoluteSize.X - WIN_W)
-        local newY = math.clamp(winStartPos.Y + delta.Y, 0,
-            Main.Parent.AbsoluteSize.Y - 42)
+    -- Track movement — use GuiObject.InputChanged on Header
+    Header.InputChanged:Connect(function(inp)
+        if not dragActive then return end
+        if inp.UserInputType ~= Enum.UserInputType.Touch
+        and inp.UserInputType ~= Enum.UserInputType.MouseMovement then return end
 
-        local pos = UDim2.new(0, newX, 0, newY)
-        Main.Position   = pos
-        Shadow.Position = UDim2.new(0, newX - 4, 0, newY - 4)
-    end
+        local dx   = inp.Position.X - startInputX
+        local dy   = inp.Position.Y - startInputY
+        local scrW = ScreenGui.AbsoluteSize.X
+        local scrH = ScreenGui.AbsoluteSize.Y
+        local nx   = math.clamp(startWinX + dx, 0, scrW  - WIN_W)
+        local ny   = math.clamp(startWinY + dy, 0, scrH  - 42)
 
-    local function onDragEnded(input)
-        if input.UserInputType == Enum.UserInputType.Touch
-        or input.UserInputType == Enum.UserInputType.MouseButton1 then
-            dragging = false
+        Main.Position   = UDim2.new(0, nx, 0, ny)
+        Shadow.Position = UDim2.new(0, nx - 4, 0, ny - 4)
+    end)
+
+    -- End drag
+    Header.InputEnded:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.Touch
+        or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragActive = false
         end
-    end
-
-    Header.InputBegan:Connect(onDragBegan)
-    UserInputService.InputChanged:Connect(onDragChanged)
-    UserInputService.InputEnded:Connect(onDragEnded)
+    end)
 end
 
-------------------------------------------------------------------------
--- MINIMIZE
-------------------------------------------------------------------------
-MinBtn.Activated:Connect(function()
-    minimized = not minimized
+-- ── MINIMIZE ─────────────────────────────────────────────────────────
+local function doMinimize(forceState)
+    if forceState ~= nil then
+        minimized = forceState
+    else
+        minimized = not minimized
+    end
+
     ContentArea.Visible = not minimized
     TabBar.Visible      = not minimized
     StatusBar.Visible   = not minimized
 
-    -- Also hide shadow bottom when minimized
-    local targetH = minimized and 42 or WIN_H
+    local targetSize   = minimized and MINI_SIZE or FULL_SIZE
+    local shadowH      = minimized and 42 or WIN_H
+
     TweenService:Create(Main,
-        TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-        { Size = minimized and MINI_SIZE or FULL_SIZE }
+        TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        { Size = targetSize }
     ):Play()
     TweenService:Create(Shadow,
-        TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-        { Size = UDim2.fromOffset(WIN_W+8, targetH+10) }
+        TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        { Size = UDim2.fromOffset(WIN_W + 8, shadowH + 10) }
     ):Play()
 
     MinBtn.Text = minimized and "+" or "—"
-end)
+end
 
+MinBtn.Activated:Connect(function() doMinimize() end)
+
+-- ── REOPEN BUTTON (shown when window is fully closed) ────────────────
 local ReopenBtn = Instance.new("TextButton", ScreenGui)
-ReopenBtn.Size            = UDim2.fromOffset(40,40)
-ReopenBtn.Position        = UDim2.new(0,8, 1,-56)   -- bottom-left, above safe area
-ReopenBtn.BackgroundColor3= Color3.fromRGB(22,32,60)
+ReopenBtn.Name            = "ReopenBtn"
+ReopenBtn.Size            = UDim2.fromOffset(44, 44)
+ReopenBtn.Position        = UDim2.new(0, 8, 1, -60)  -- bottom-left
+ReopenBtn.BackgroundColor3= Color3.fromRGB(22, 32, 60)
 ReopenBtn.Text            = "🛠"
-ReopenBtn.TextSize        = 20
+ReopenBtn.TextSize        = 22
 ReopenBtn.Font            = Enum.Font.GothamBold
 ReopenBtn.TextColor3      = Color3.new(1,1,1)
-ReopenBtn.ZIndex          = 5
-Instance.new("UICorner",  ReopenBtn).CornerRadius = UDim.new(1,0)
-Instance.new("UIStroke",  ReopenBtn).Color = Color3.fromRGB(80,140,255)
+ReopenBtn.ZIndex          = 20
+ReopenBtn.Visible         = false   -- only appears after Close
+Instance.new("UICorner", ReopenBtn).CornerRadius = UDim.new(1, 0)
+local rs = Instance.new("UIStroke", ReopenBtn)
+rs.Color     = Color3.fromRGB(80, 140, 255)
+rs.Thickness = 1.5
 
+-- Close → hide window, show reopen button
 CloseBtn.Activated:Connect(function()
     Main.Visible        = false
     Shadow.Visible      = false
     FlyControls.Visible = false
+    ReopenBtn.Visible   = true
 end)
 
+-- Reopen → show window, hide reopen button
 ReopenBtn.Activated:Connect(function()
-    Main.Visible   = not Main.Visible
-    Shadow.Visible = Main.Visible
-    if not Main.Visible then
-        FlyControls.Visible = false
-    elseif State.Fly then
+    Main.Visible        = true
+    Shadow.Visible      = true
+    ReopenBtn.Visible   = false
+    -- Restore fly controls if fly is active
+    if State.Fly then
         FlyControls.Visible = true
     end
 end)
