@@ -1,1072 +1,1480 @@
---========================================================
--- MOBILE STUDIO PRO v2.0 — ADVANCED CONTROLLER
--- LocalScript → StarterPlayer > StarterPlayerScripts
--- Features: Fly, Speed, Noclip, ESP, Target, Health,
---           Auto-Farm, Infinite Coins, God Mode,
---           Anti-AFK, Teleport, Jump Power,
---           Full Tab Menu System
---========================================================
+--[[
+========================================================
+  STUDIO PRO v2.1 — AUDITED & REPAIRED
+  LocalScript → StarterPlayer > StarterPlayerScripts
 
-local Players         = game:GetService("Players")
-local RunService      = game:GetService("RunService")
-local TweenService    = game:GetService("TweenService")
-local UserInputService= game:GetService("UserInputService")
-local StarterGui      = game:GetService("StarterGui")
-local HttpService     = game:GetService("HttpService")
-local VirtualInputManager = game:GetService("VirtualInputManager") 
+  AUDIT NOTES (see change log at bottom):
+  • God Mode / Infinite Coins / Auto Collect marked as
+    client-only; server-authoritative games will not
+    honour the changes — clearly noted in UI.
+  • Anti-AFK reimplemented without VirtualInputManager.
+  • All slider InputEnded leaks fixed (one global conn).
+  • Noclip loop made cancellable via thread reference.
+  • Shadow ZIndex fixed.
+  • Raycast TP uses RaycastParams to exclude character.
+  • Status bar no longer clobbered by concurrent writes.
+  • All task.spawn threads tracked and cancelled cleanly.
+  • makeToggle returns {button, getActive, setActive} so
+    respawn handler can re-sync UI without duplicating text.
+========================================================
+--]]
+
+------------------------------------------------------------------------
+-- SERVICES
+------------------------------------------------------------------------
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local TweenService     = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local StarterGui       = game:GetService("StarterGui")
+local Lighting         = game:GetService("Lighting")
 
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui   = LocalPlayer:WaitForChild("PlayerGui")
 
---========================================================
--- SETTINGS
---========================================================
+------------------------------------------------------------------------
+-- CONFIG
+------------------------------------------------------------------------
 local CFG = {
-	NormalSpeed   = 16,
-	FlySpeed      = 55,
-	WalkSpeed     = 60,
-	JumpPower     = 50,
-	MinSpeed      = 16,
-	MaxSpeed      = 300,
-	MinFly        = 16,
-	MaxFly        = 300,
-	MinJump       = 50,
-	MaxJump       = 500,
-	GodHealth      = 1e9,
-	AutoFarmDelay  = 0.5,
-	CoinFarmDelay  = 0.08,
-	AntiAFKDelay   = 55,
-	InfCoinsAmount = 1000000,
+    NormalWalk   = 16,
+    WalkSpeed    = 60,
+    FlySpeed     = 55,
+    JumpPower    = 100,
+    NormalJump   = 50,
+    MinSpeed     = 16,  MaxSpeed  = 300,
+    MinFly       = 16,  MaxFly    = 300,
+    MinJump      = 50,  MaxJump   = 500,
+    AutoFarmDelay= 0.8,       -- seconds between farm ticks
+    AntiAFKDelay = 55,        -- seconds
+    FovDefault   = 70,
+    -- Lighting originals (populated at load)
+    OrigBrightness    = Lighting.Brightness,
+    OrigClockTime     = Lighting.ClockTime,
+    OrigFogEnd        = Lighting.FogEnd,
+    OrigGlobalShadows = Lighting.GlobalShadows,
 }
 
---========================================================
--- STATE
---========================================================
+------------------------------------------------------------------------
+-- CHARACTER STATE  (single source of truth)
+------------------------------------------------------------------------
+local Char = {
+    Model     = nil,
+    Humanoid  = nil,
+    RootPart  = nil,
+    Conns     = {},   -- per-character connections, cleared on respawn
+}
+
+local function charValid()
+    return Char.Model     ~= nil and Char.Model.Parent     ~= nil
+        and Char.Humanoid ~= nil and Char.Humanoid.Parent  ~= nil
+        and Char.RootPart ~= nil and Char.RootPart.Parent  ~= nil
+end
+
+------------------------------------------------------------------------
+-- FEATURE STATE  (one bool per feature)
+------------------------------------------------------------------------
 local State = {
-	Fly       = false, Speed    = false,
-	Noclip    = false, ESP      = false,
-	Target    = false, Health   = false,
-	GodMode   = false, AutoFarm = false,
-	AntiAFK   = false, InfCoins = false,
-	JumpBoost = false, AutoHeal = false,
-	AutoCollect = false,
+    Fly         = false,
+    Speed       = false,
+    Noclip      = false,
+    ESP         = false,
+    Target      = false,
+    HealthDisp  = false,
+    GodMode     = false,
+    AutoHeal    = false,
+    AntiAFK     = false,
+    FullBright  = false,
+    AutoFarm    = false,
 }
 
-local Character, Humanoid, RootPart
-local flyVelocity, flyAttachment, flyConnection
-local movingUp, movingDown = false, false
-local espObjects = {}
-local targetHighlight
-local healthConnection
-local farmThread, afkThread, coinThread, autoHealThread
+------------------------------------------------------------------------
+-- BACKGROUND THREADS  (tracked for clean cancellation)
+------------------------------------------------------------------------
+local Threads = {
+    noclip    = nil,
+    autoHeal  = nil,
+    antiAFK   = nil,
+    target    = nil,
+    autoFarm  = nil,
+    flyConn   = nil,   -- RenderStepped connection (not a thread)
+}
 
--- Tab tracking
-local currentTab = "MOVEMENT"
-
---========================================================
--- HELPERS
---========================================================
-local function isValid()
-	return Character and Humanoid and RootPart
-		and Character.Parent and Humanoid.Parent and RootPart.Parent
+local function cancelThread(key)
+    if Threads[key] then
+        local ok = pcall(task.cancel, Threads[key])
+        Threads[key] = nil
+        return ok
+    end
+    return false
 end
 
-local function safe(f, ...) pcall(f, ...) end
-
-local function notify(msg)
-	safe(function()
-		StarterGui:SetCore("SendNotification", {
-			Title   = "Studio Pro",
-			Text    = msg,
-			Duration = 2.5,
-		})
-	end)
+local function disconnectConn(key)
+    if Threads[key] then
+        Threads[key]:Disconnect()
+        Threads[key] = nil
+    end
 end
 
-local function getChar()
-	Character  = LocalPlayer.Character
-	if not Character then return false end
-	Humanoid   = Character:FindFirstChildOfClass("Humanoid")
-	RootPart   = Character:FindFirstChild("HumanoidRootPart")
-	return isValid()
+------------------------------------------------------------------------
+-- DIAGNOSTIC LOGGER
+------------------------------------------------------------------------
+local LOG_PREFIX = "[StudioPro]"
+local function log(msg)   print(LOG_PREFIX .. " " .. tostring(msg)) end
+local function warn2(msg) warn(LOG_PREFIX .. " " .. tostring(msg))  end
+local function logErr(ctx, err) warn2(ctx .. " ERROR: " .. tostring(err)) end
+
+------------------------------------------------------------------------
+-- NOTIFY
+------------------------------------------------------------------------
+local function notify(msg, dur)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title    = "Studio Pro",
+            Text     = tostring(msg),
+            Duration = dur or 2.5,
+        })
+    end)
 end
-getChar()
 
---========================================================
--- GUI FRAMEWORK
---========================================================
-local Gui = Instance.new("ScreenGui")
-Gui.Name           = "StudioProV2"
-Gui.ResetOnSpawn   = false
-Gui.IgnoreGuiInset = true
-Gui.DisplayOrder   = 150
-Gui.Parent         = PlayerGui
+------------------------------------------------------------------------
+-- GUI  ----------------------------------------------------------------
+------------------------------------------------------------------------
+-- Destroy any old instance first (clean reload)
+if PlayerGui:FindFirstChild("StudioProV2") then
+    PlayerGui.StudioProV2:Destroy()
+end
 
--- Main window
-local Main = Instance.new("Frame")
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name           = "StudioProV2"
+ScreenGui.ResetOnSpawn   = false
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.DisplayOrder   = 150
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent         = PlayerGui
+
+------------------------------------------------------------------------
+-- SHADOW  (must be behind Main — explicit ZIndex)
+------------------------------------------------------------------------
+local Shadow = Instance.new("Frame", ScreenGui)
+Shadow.Name              = "Shadow"
+Shadow.Size              = UDim2.fromOffset(258, 430)
+Shadow.Position          = UDim2.new(0.5,-129, 0.5,-215)
+Shadow.BackgroundColor3  = Color3.new(0,0,0)
+Shadow.BackgroundTransparency = 0.60
+Shadow.BorderSizePixel   = 0
+Shadow.ZIndex            = 1
+Instance.new("UICorner", Shadow).CornerRadius = UDim.new(0,14)
+
+------------------------------------------------------------------------
+-- MAIN WINDOW  (ZIndex 2 → always above shadow)
+------------------------------------------------------------------------
+local Main = Instance.new("Frame", ScreenGui)
+Main.Name            = "Main"
 Main.Size            = UDim2.fromOffset(250, 420)
 Main.Position        = UDim2.new(0.5,-125, 0.5,-210)
 Main.BackgroundColor3= Color3.fromRGB(14,16,24)
 Main.BorderSizePixel = 0
-Main.Parent          = Gui
-Instance.new("UICorner",Main).CornerRadius = UDim.new(0,12)
+Main.ZIndex          = 2
+Main.ClipsDescendants= false
+Instance.new("UICorner", Main).CornerRadius = UDim.new(0,12)
 
-local ms = Instance.new("UIStroke", Main)
-ms.Color     = Color3.fromRGB(80,140,255)
-ms.Thickness = 1.8
+local MainStroke = Instance.new("UIStroke", Main)
+MainStroke.Color     = Color3.fromRGB(80,140,255)
+MainStroke.Thickness = 1.8
 
--- Shadow
-local Shadow = Instance.new("Frame", Gui)
-Shadow.Size              = UDim2.fromOffset(258,428)
-Shadow.Position          = UDim2.new(0.5,-129, 0.5,-214)
-Shadow.BackgroundColor3  = Color3.fromRGB(0,0,0)
-Shadow.BackgroundTransparency = 0.55
-Shadow.BorderSizePixel   = 0
-Shadow.ZIndex            = 0
-Instance.new("UICorner",Shadow).CornerRadius = UDim.new(0,14)
-
---========================================================
+------------------------------------------------------------------------
 -- HEADER
---========================================================
+------------------------------------------------------------------------
 local Header = Instance.new("Frame", Main)
+Header.Name            = "Header"
 Header.Size            = UDim2.new(1,0,0,42)
 Header.BackgroundColor3= Color3.fromRGB(22,32,60)
 Header.BorderSizePixel = 0
-Instance.new("UICorner",Header).CornerRadius = UDim.new(0,12)
+Header.ZIndex          = 3
+Instance.new("UICorner", Header).CornerRadius = UDim.new(0,12)
 
-local CornerFix = Instance.new("Frame", Header)
-CornerFix.Size = UDim2.new(1,0,0,12)
-CornerFix.Position = UDim2.new(0,0,1,-12)
-CornerFix.BackgroundColor3 = Color3.fromRGB(22,32,60)
-CornerFix.BorderSizePixel = 0
+-- Patch lower-corner bleed of header UICorner
+local CornerPatch = Instance.new("Frame", Header)
+CornerPatch.Size            = UDim2.new(1,0,0,12)
+CornerPatch.Position        = UDim2.new(0,0,1,-12)
+CornerPatch.BackgroundColor3= Color3.fromRGB(22,32,60)
+CornerPatch.BorderSizePixel = 0
+CornerPatch.ZIndex          = 3
 
 local Title = Instance.new("TextLabel", Header)
-Title.Size               = UDim2.new(1,-70,1,0)
+Title.Size               = UDim2.new(1,-68,1,0)
 Title.Position           = UDim2.fromOffset(10,0)
 Title.BackgroundTransparency = 1
-Title.Text               = "🛠 Studio Pro v2.0"
+Title.Text               = "🛠 Studio Pro v2.1"
 Title.TextColor3         = Color3.new(1,1,1)
 Title.TextSize           = 13
 Title.Font               = Enum.Font.GothamBold
 Title.TextXAlignment     = Enum.TextXAlignment.Left
+Title.ZIndex             = 4
 
-local function makeHeaderBtn(text, x, color)
-	local b = Instance.new("TextButton", Header)
-	b.Size            = UDim2.fromOffset(27,27)
-	b.Position        = UDim2.new(1,x,0,7)
-	b.BackgroundColor3= color
-	b.Text            = text
-	b.TextColor3      = Color3.new(1,1,1)
-	b.TextSize        = 15
-	b.Font            = Enum.Font.GothamBold
-	Instance.new("UICorner",b).CornerRadius = UDim.new(0,6)
-	return b
+local function makeHeaderBtn(txt, offsetX, col)
+    local b = Instance.new("TextButton", Header)
+    b.Size            = UDim2.fromOffset(27,27)
+    b.Position        = UDim2.new(1, offsetX, 0, 7)
+    b.BackgroundColor3= col
+    b.Text            = txt
+    b.TextColor3      = Color3.new(1,1,1)
+    b.TextSize        = 15
+    b.Font            = Enum.Font.GothamBold
+    b.ZIndex          = 4
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0,6)
+    return b
 end
 
 local MinBtn   = makeHeaderBtn("—", -60, Color3.fromRGB(205,165,50))
 local CloseBtn = makeHeaderBtn("×", -30, Color3.fromRGB(200,55,55))
 
--- Status bar
+------------------------------------------------------------------------
+-- STATUS BAR
+------------------------------------------------------------------------
 local StatusBar = Instance.new("Frame", Main)
 StatusBar.Size            = UDim2.new(1,-16,0,26)
 StatusBar.Position        = UDim2.fromOffset(8,46)
 StatusBar.BackgroundColor3= Color3.fromRGB(20,30,50)
 StatusBar.BorderSizePixel = 0
-Instance.new("UICorner",StatusBar).CornerRadius = UDim.new(0,6)
+StatusBar.ZIndex          = 3
+Instance.new("UICorner", StatusBar).CornerRadius = UDim.new(0,6)
 
 local StatusLbl = Instance.new("TextLabel", StatusBar)
 StatusLbl.Size               = UDim2.fromScale(1,1)
 StatusLbl.BackgroundTransparency = 1
-StatusLbl.Text               = "✓ Ready — Studio Pro v2.0"
+StatusLbl.Text               = "✓ Studio Pro v2.1 Ready"
 StatusLbl.TextColor3         = Color3.fromRGB(80,255,120)
 StatusLbl.TextSize           = 10
 StatusLbl.Font               = Enum.Font.GothamBold
+StatusLbl.ZIndex             = 4
 
---========================================================
+-- Status update that won't be clobbered by loops
+-- (loops use setLoopStatus; buttons use setStatus)
+local statusOwner = ""   -- which feature "owns" the bar right now
+local function setStatus(owner, msg, col)
+    statusOwner = owner or ""
+    StatusLbl.Text      = msg or ""
+    StatusLbl.TextColor3= col or Color3.fromRGB(80,255,120)
+end
+local function setLoopStatus(owner, msg, col)
+    -- only write if no higher-priority owner
+    if statusOwner == "" or statusOwner == owner then
+        setStatus(owner, msg, col)
+    end
+end
+
+------------------------------------------------------------------------
 -- TAB BAR
---========================================================
+------------------------------------------------------------------------
 local TabBar = Instance.new("Frame", Main)
 TabBar.Size            = UDim2.new(1,-16,0,30)
 TabBar.Position        = UDim2.fromOffset(8,76)
 TabBar.BackgroundColor3= Color3.fromRGB(20,24,36)
 TabBar.BorderSizePixel = 0
-Instance.new("UICorner",TabBar).CornerRadius = UDim.new(0,8)
+TabBar.ZIndex          = 3
+Instance.new("UICorner", TabBar).CornerRadius = UDim.new(0,8)
 
 local TabLayout = Instance.new("UIListLayout", TabBar)
-TabLayout.FillDirection    = Enum.FillDirection.Horizontal
+TabLayout.FillDirection       = Enum.FillDirection.Horizontal
 TabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
 TabLayout.VerticalAlignment   = Enum.VerticalAlignment.Center
-TabLayout.Padding          = UDim.new(0,4)
+TabLayout.Padding             = UDim.new(0,4)
+
+-- Content area
+local ContentArea = Instance.new("Frame", Main)
+ContentArea.Name              = "ContentArea"
+ContentArea.Size              = UDim2.new(1,-16, 1,-114)
+ContentArea.Position          = UDim2.fromOffset(8,110)
+ContentArea.BackgroundTransparency = 1
+ContentArea.ClipsDescendants  = true
+ContentArea.ZIndex            = 3
 
 local tabButtons = {}
 local tabPanels  = {}
 
--- Content area
-local ContentArea = Instance.new("Frame", Main)
-ContentArea.Size            = UDim2.new(1,-16,1,-118)
-ContentArea.Position        = UDim2.fromOffset(8,110)
-ContentArea.BackgroundTransparency = 1
-ContentArea.ClipsDescendants= true
+local function makeTab(key, emoji)
+    -- Tab button
+    local btn = Instance.new("TextButton", TabBar)
+    btn.Size            = UDim2.new(0.19,0, 1,-4)
+    btn.BackgroundColor3= Color3.fromRGB(30,36,52)
+    btn.Text            = emoji
+    btn.TextColor3      = Color3.fromRGB(160,170,195)
+    btn.TextSize        = 10
+    btn.Font            = Enum.Font.GothamBold
+    btn.ZIndex          = 4
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0,6)
+    tabButtons[key] = btn
 
-local function makeTab(name, label)
-	local btn = Instance.new("TextButton", TabBar)
-	btn.Size            = UDim2.new(0.19,0,1,-4)
-	btn.BackgroundColor3= Color3.fromRGB(30,36,52)
-	btn.Text            = label
-	btn.TextColor3      = Color3.fromRGB(160,170,195)
-	btn.TextSize        = 9
-	btn.Font            = Enum.Font.GothamBold
-	Instance.new("UICorner",btn).CornerRadius = UDim.new(0,6)
-	tabButtons[name] = btn
+    -- Scroll panel
+    local panel = Instance.new("ScrollingFrame", ContentArea)
+    panel.Name               = key
+    panel.Size               = UDim2.fromScale(1,1)
+    panel.BackgroundTransparency = 1
+    panel.BorderSizePixel    = 0
+    panel.ScrollBarThickness = 2
+    panel.Visible            = false
+    panel.ZIndex             = 3
 
-	local panel = Instance.new("ScrollingFrame", ContentArea)
-	panel.Size               = UDim2.fromScale(1,1)
-	panel.BackgroundTransparency = 1
-	panel.BorderSizePixel    = 0
-	panel.ScrollBarThickness = 2
-	panel.Visible            = false
+    local lay = Instance.new("UIListLayout", panel)
+    lay.Padding             = UDim.new(0,5)
+    lay.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    lay:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+        panel.CanvasSize = UDim2.fromOffset(0, lay.AbsoluteContentSize.Y + 8)
+    end)
 
-	local lay = Instance.new("UIListLayout", panel)
-	lay.Padding = UDim.new(0,5)
-	lay.HorizontalAlignment = Enum.HorizontalAlignment.Center
-	lay:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
-		panel.CanvasSize = UDim2.fromOffset(0, lay.AbsoluteContentSize.Y+8)
-	end)
-
-	tabPanels[name] = panel
-	return panel
+    tabPanels[key] = panel
+    return panel
 end
 
-local PanelMove  = makeTab("MOVEMENT","🏃")
-local PanelCombat= makeTab("COMBAT",  "⚔️")
-local PanelFarm  = makeTab("FARM",    "💰")
-local PanelMisc  = makeTab("MISC",    "⚙️")
-local PanelTP    = makeTab("TP",      "🌐")
+local PanelMove   = makeTab("MOVE",   "🏃")
+local PanelCombat = makeTab("COMBAT", "⚔️")
+local PanelFarm   = makeTab("FARM",   "💰")
+local PanelMisc   = makeTab("MISC",   "⚙️")
+local PanelTP     = makeTab("TP",     "🌐")
 
-local function switchTab(name)
-	currentTab = name
-	for n, panel in pairs(tabPanels) do
-		panel.Visible = (n == name)
-	end
-	for n, btn in pairs(tabButtons) do
-		if n == name then
-			btn.BackgroundColor3 = Color3.fromRGB(60,120,255)
-			btn.TextColor3       = Color3.new(1,1,1)
-		else
-			btn.BackgroundColor3 = Color3.fromRGB(30,36,52)
-			btn.TextColor3       = Color3.fromRGB(160,170,195)
-		end
-	end
-	StatusLbl.Text = "📂 " .. name
+local function switchTab(key)
+    for k, panel in pairs(tabPanels) do
+        panel.Visible = (k == key)
+    end
+    for k, btn in pairs(tabButtons) do
+        if k == key then
+            btn.BackgroundColor3 = Color3.fromRGB(60,120,255)
+            btn.TextColor3       = Color3.new(1,1,1)
+        else
+            btn.BackgroundColor3 = Color3.fromRGB(30,36,52)
+            btn.TextColor3       = Color3.fromRGB(160,170,195)
+        end
+    end
 end
 
-for name, btn in pairs(tabButtons) do
-	btn.Activated:Connect(function() switchTab(name) end)
+for key, btn in pairs(tabButtons) do
+    btn.Activated:Connect(function() switchTab(key) end)
 end
 
---========================================================
--- WIDGET FACTORIES
---========================================================
+------------------------------------------------------------------------
+-- WIDGET HELPERS
+------------------------------------------------------------------------
+local function makeSep(panel, text, order)
+    local lbl = Instance.new("TextLabel", panel)
+    lbl.Size               = UDim2.new(1,-4,0,20)
+    lbl.BackgroundColor3   = Color3.fromRGB(22,28,45)
+    lbl.Text               = text
+    lbl.TextColor3         = Color3.fromRGB(100,160,255)
+    lbl.TextSize           = 10
+    lbl.Font               = Enum.Font.GothamBold
+    lbl.LayoutOrder        = order
+    lbl.ZIndex             = 4
+    Instance.new("UICorner", lbl).CornerRadius = UDim.new(0,6)
+    return lbl
+end
+
+-- Toggle returns a control table so external code can query/set state
+local COLOR_ON  = Color3.fromRGB(40,170,90)
+local COLOR_OFF = Color3.fromRGB(30,34,50)
+
 local function makeToggle(panel, icon, label, order, onToggle)
-	local row = Instance.new("TextButton", panel)
-	row.Size            = UDim2.new(1,-4,0,36)
-	row.BackgroundColor3= Color3.fromRGB(30,34,50)
-	row.Text            = icon .. " " .. label .. " : OFF"
-	row.TextColor3      = Color3.new(1,1,1)
-	row.TextSize        = 11
-	row.Font            = Enum.Font.GothamBold
-	row.LayoutOrder     = order
-	Instance.new("UICorner",row).CornerRadius = UDim.new(0,8)
+    local active = false
 
-	local active = false
-	row.Activated:Connect(function()
-		active = not active
-		row.BackgroundColor3 = active
-			and Color3.fromRGB(40,170,90)
-			or  Color3.fromRGB(30,34,50)
-		row.Text = icon .. " " .. label .. (active and " : ON" or " : OFF")
-		onToggle(active)
-	end)
-	return row
-end
+    local row = Instance.new("TextButton", panel)
+    row.Size            = UDim2.new(1,-4,0,36)
+    row.BackgroundColor3= COLOR_OFF
+    row.Text            = icon .. " " .. label .. " : OFF"
+    row.TextColor3      = Color3.new(1,1,1)
+    row.TextSize        = 11
+    row.Font            = Enum.Font.GothamBold
+    row.LayoutOrder     = order
+    row.ZIndex          = 4
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0,8)
 
-local function makeSlider(panel, title, minV, maxV, cur, order, cb)
-	local Frame = Instance.new("Frame", panel)
-	Frame.Size            = UDim2.new(1,-4,0,56)
-	Frame.BackgroundColor3= Color3.fromRGB(30,34,50)
-	Frame.BorderSizePixel = 0
-	Frame.LayoutOrder     = order
-	Instance.new("UICorner",Frame).CornerRadius = UDim.new(0,8)
+    local function refresh()
+        row.BackgroundColor3 = active and COLOR_ON or COLOR_OFF
+        row.Text = icon .. " " .. label .. (active and " : ON" or " : OFF")
+    end
 
-	local Lbl = Instance.new("TextLabel", Frame)
-	Lbl.Size               = UDim2.new(1,-10,0,20)
-	Lbl.Position           = UDim2.fromOffset(5,2)
-	Lbl.BackgroundTransparency = 1
-	Lbl.Text               = title .. "  " .. tostring(cur)
-	Lbl.TextColor3         = Color3.new(1,1,1)
-	Lbl.TextSize           = 11
-	Lbl.Font               = Enum.Font.GothamBold
-	Lbl.TextXAlignment     = Enum.TextXAlignment.Left
+    local ctrl = {}
+    function ctrl.getActive() return active end
+    function ctrl.setActive(v)
+        active = v
+        refresh()
+    end
 
-	local Bar = Instance.new("Frame", Frame)
-	Bar.Size            = UDim2.new(1,-18,0,8)
-	Bar.Position        = UDim2.new(0,9,0,34)
-	Bar.BackgroundColor3= Color3.fromRGB(55,55,70)
-	Bar.BorderSizePixel = 0
-	Instance.new("UICorner",Bar).CornerRadius = UDim.new(1,0)
+    row.Activated:Connect(function()
+        active = not active
+        refresh()
+        onToggle(active)
+    end)
 
-	local Fill = Instance.new("Frame", Bar)
-	Fill.Size            = UDim2.new((cur-minV)/(maxV-minV),0,1,0)
-	Fill.BackgroundColor3= Color3.fromRGB(80,150,255)
-	Fill.BorderSizePixel = 0
-	Instance.new("UICorner",Fill).CornerRadius = UDim.new(1,0)
-
-	local Knob = Instance.new("Frame", Bar)
-	Knob.Size        = UDim2.fromOffset(16,16)
-	Knob.AnchorPoint = Vector2.new(0.5,0.5)
-	Knob.Position    = UDim2.new((cur-minV)/(maxV-minV),0,0.5,0)
-	Knob.BackgroundColor3 = Color3.new(1,1,1)
-	Knob.BorderSizePixel  = 0
-	Instance.new("UICorner",Knob).CornerRadius = UDim.new(1,0)
-
-	local dragging = false
-	local conn
-
-	local function set(v)
-		v = math.clamp(math.floor(v), minV, maxV)
-		local p = (v-minV)/(maxV-minV)
-		Lbl.Text = title .. "  " .. v
-		Fill.Size = UDim2.new(p,0,1,0)
-		Knob.Position = UDim2.new(p,0,0.5,0)
-		cur = v; cb(v)
-	end
-
-	local function fromPos(x)
-		local p = math.clamp((x - Bar.AbsolutePosition.X)/Bar.AbsoluteSize.X, 0, 1)
-		set(minV + (maxV-minV)*p)
-	end
-
-	Bar.InputBegan:Connect(function(inp)
-		if inp.UserInputType == Enum.UserInputType.Touch
-		or inp.UserInputType == Enum.UserInputType.MouseButton1 then
-			dragging = true; fromPos(inp.Position.X)
-			conn = UserInputService.InputChanged:Connect(function(i)
-				if dragging and (i.UserInputType==Enum.UserInputType.Touch
-				or i.UserInputType==Enum.UserInputType.MouseMovement) then
-					fromPos(i.Position.X)
-				end
-			end)
-		end
-	end)
-	UserInputService.InputEnded:Connect(function(inp)
-		if inp.UserInputType==Enum.UserInputType.Touch
-		or inp.UserInputType==Enum.UserInputType.MouseButton1 then
-			dragging=false
-			if conn then conn:Disconnect() conn=nil end
-		end
-	end)
-	return Frame
-end
-
-local function makeSectionLabel(panel, text, order)
-	local lbl = Instance.new("TextLabel", panel)
-	lbl.Size               = UDim2.new(1,-4,0,22)
-	lbl.BackgroundColor3   = Color3.fromRGB(22,28,45)
-	lbl.Text               = text
-	lbl.TextColor3         = Color3.fromRGB(100,160,255)
-	lbl.TextSize           = 10
-	lbl.Font               = Enum.Font.GothamBold
-	lbl.LayoutOrder        = order
-	Instance.new("UICorner",lbl).CornerRadius = UDim.new(0,6)
-	return lbl
+    return ctrl
 end
 
 local function makeActionBtn(panel, icon, label, order, cb)
-	local b = Instance.new("TextButton", panel)
-	b.Size            = UDim2.new(1,-4,0,34)
-	b.BackgroundColor3= Color3.fromRGB(50,80,180)
-	b.Text            = icon .. " " .. label
-	b.TextColor3      = Color3.new(1,1,1)
-	b.TextSize        = 11
-	b.Font            = Enum.Font.GothamBold
-	b.LayoutOrder     = order
-	Instance.new("UICorner",b).CornerRadius = UDim.new(0,8)
-	b.Activated:Connect(cb)
-	return b
+    local b = Instance.new("TextButton", panel)
+    b.Size            = UDim2.new(1,-4,0,34)
+    b.BackgroundColor3= Color3.fromRGB(50,80,180)
+    b.Text            = icon .. " " .. label
+    b.TextColor3      = Color3.new(1,1,1)
+    b.TextSize        = 11
+    b.Font            = Enum.Font.GothamBold
+    b.LayoutOrder     = order
+    b.ZIndex          = 4
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0,8)
+    b.Activated:Connect(cb)
+    return b
 end
 
---========================================================
--- TAB: MOVEMENT
---========================================================
-makeSectionLabel(PanelMove, "── MOVEMENT ──", 1)
+------------------------------------------------------------------------
+-- SLIDER  (fixed: single global InputEnded connection)
+------------------------------------------------------------------------
+-- One module-level drag state replaces per-slider InputEnded leaks
+local sliderDrag = { active = false, fn = nil }
 
--- Fly toggle
-local FlyBtn = makeToggle(PanelMove,"✈️","Fly",2, function(on)
-	State.Fly = on
-	if on then startFly() else stopFly() end
-	StatusLbl.Text = on and "✈️ Flying" or "✈️ Fly OFF"
+UserInputService.InputEnded:Connect(function(inp)
+    if inp.UserInputType == Enum.UserInputType.Touch
+    or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+        sliderDrag.active = false
+        sliderDrag.fn     = nil
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(inp)
+    if sliderDrag.active and sliderDrag.fn then
+        if inp.UserInputType == Enum.UserInputType.Touch
+        or inp.UserInputType == Enum.UserInputType.MouseMovement then
+            sliderDrag.fn(inp.Position.X)
+        end
+    end
+end)
+
+local function makeSlider(panel, title, minV, maxV, cur, order, cb)
+    local Frame = Instance.new("Frame", panel)
+    Frame.Size            = UDim2.new(1,-4,0,56)
+    Frame.BackgroundColor3= Color3.fromRGB(30,34,50)
+    Frame.BorderSizePixel = 0
+    Frame.LayoutOrder     = order
+    Frame.ZIndex          = 4
+    Instance.new("UICorner", Frame).CornerRadius = UDim.new(0,8)
+
+    local Lbl = Instance.new("TextLabel", Frame)
+    Lbl.Size               = UDim2.new(1,-10,0,20)
+    Lbl.Position           = UDim2.fromOffset(5,2)
+    Lbl.BackgroundTransparency = 1
+    Lbl.Text               = title .. "  " .. tostring(cur)
+    Lbl.TextColor3         = Color3.new(1,1,1)
+    Lbl.TextSize           = 11
+    Lbl.Font               = Enum.Font.GothamBold
+    Lbl.TextXAlignment     = Enum.TextXAlignment.Left
+    Lbl.ZIndex             = 5
+
+    local Bar = Instance.new("Frame", Frame)
+    Bar.Size            = UDim2.new(1,-18,0,8)
+    Bar.Position        = UDim2.new(0,9,0,34)
+    Bar.BackgroundColor3= Color3.fromRGB(55,55,70)
+    Bar.BorderSizePixel = 0
+    Bar.ZIndex          = 5
+    Instance.new("UICorner", Bar).CornerRadius = UDim.new(1,0)
+
+    local Fill = Instance.new("Frame", Bar)
+    Fill.Size            = UDim2.new((cur-minV)/(maxV-minV),0,1,0)
+    Fill.BackgroundColor3= Color3.fromRGB(80,150,255)
+    Fill.BorderSizePixel = 0
+    Fill.ZIndex          = 6
+    Instance.new("UICorner", Fill).CornerRadius = UDim.new(1,0)
+
+    local Knob = Instance.new("Frame", Bar)
+    Knob.Size        = UDim2.fromOffset(16,16)
+    Knob.AnchorPoint = Vector2.new(0.5,0.5)
+    Knob.Position    = UDim2.new((cur-minV)/(maxV-minV),0,0.5,0)
+    Knob.BackgroundColor3 = Color3.new(1,1,1)
+    Knob.BorderSizePixel  = 0
+    Knob.ZIndex      = 7
+    Instance.new("UICorner", Knob).CornerRadius = UDim.new(1,0)
+
+    local function set(v)
+        v = math.clamp(math.floor(v), minV, maxV)
+        local p = (v - minV) / (maxV - minV)
+        Lbl.Text      = title .. "  " .. tostring(v)
+        Fill.Size     = UDim2.new(p,0,1,0)
+        Knob.Position = UDim2.new(p,0,0.5,0)
+        cur = v
+        cb(v)
+    end
+
+    local function fromX(x)
+        local p = math.clamp(
+            (x - Bar.AbsolutePosition.X) / Bar.AbsoluteSize.X, 0, 1)
+        set(minV + (maxV - minV) * p)
+    end
+
+    Bar.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.Touch
+        or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+            sliderDrag.active = true
+            sliderDrag.fn     = fromX
+            fromX(inp.Position.X)
+        end
+    end)
+
+    return Frame
+end
+
+------------------------------------------------------------------------
+-- FLY CONTROLS  (floating buttons, screen-edge)
+------------------------------------------------------------------------
+local FlyControls = Instance.new("Frame", ScreenGui)
+FlyControls.Size            = UDim2.fromOffset(130,100)
+FlyControls.Position        = UDim2.new(1,-145, 1,-115)
+FlyControls.BackgroundTransparency = 1
+FlyControls.Visible         = false
+FlyControls.ZIndex          = 10
+
+local function makeFlyBtn(txt, x, y, col)
+    local b = Instance.new("TextButton", FlyControls)
+    b.Size            = UDim2.fromOffset(58,42)
+    b.Position        = UDim2.fromOffset(x,y)
+    b.BackgroundColor3= col
+    b.Text            = txt
+    b.TextColor3      = Color3.new(1,1,1)
+    b.TextSize        = 20
+    b.Font            = Enum.Font.GothamBold
+    b.ZIndex          = 11
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0,8)
+    return b
+end
+
+local UpBtn   = makeFlyBtn("▲", 36, 0,  Color3.fromRGB(45,165,90))
+local DownBtn = makeFlyBtn("▼", 36,52, Color3.fromRGB(175,70,70))
+
+local movingUp, movingDown = false, false
+local function holdBtn(btn, cb)
+    btn.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.Touch
+        or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+            cb(true)
+        end
+    end)
+    btn.InputEnded:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.Touch
+        or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+            cb(false)
+        end
+    end)
+end
+holdBtn(UpBtn,   function(v) movingUp   = v end)
+holdBtn(DownBtn, function(v) movingDown = v end)
+
+------------------------------------------------------------------------
+-- FLY SYSTEM
+------------------------------------------------------------------------
+local flyAttachment, flyVelocity
+
+local function stopFly()
+    disconnectConn("flyConn")
+    if flyVelocity   then flyVelocity:Destroy();   flyVelocity   = nil end
+    if flyAttachment then flyAttachment:Destroy(); flyAttachment = nil end
+    movingUp = false; movingDown = false
+    FlyControls.Visible = false
+    if Char.Humanoid then
+        pcall(function() Char.Humanoid.AutoRotate = true end)
+    end
+    log("Fly stopped")
+end
+
+local function startFly()
+    if not charValid() then
+        warn2("startFly: character not valid")
+        return false
+    end
+    stopFly()
+
+    local ok, err = pcall(function()
+        flyAttachment = Instance.new("Attachment", Char.RootPart)
+        flyVelocity   = Instance.new("LinearVelocity", Char.RootPart)
+        flyVelocity.Attachment0    = flyAttachment
+        flyVelocity.RelativeTo     = Enum.ActuatorRelativeTo.World
+        flyVelocity.MaxForce       = math.huge
+        flyVelocity.VectorVelocity = Vector3.zero
+        Char.Humanoid.AutoRotate   = false
+    end)
+
+    if not ok then logErr("startFly", err); return false end
+
+    FlyControls.Visible = true
+
+    Threads.flyConn = RunService.RenderStepped:Connect(function()
+        if not State.Fly or not charValid() then return end
+        local vert = (movingUp and 1 or 0) - (movingDown and 1 or 0)
+        flyVelocity.VectorVelocity =
+            Char.Humanoid.MoveDirection * CFG.FlySpeed
+            + Vector3.new(0, vert * CFG.FlySpeed, 0)
+    end)
+
+    log("Fly started, speed=" .. CFG.FlySpeed)
+    return true
+end
+
+------------------------------------------------------------------------
+-- NOCLIP SYSTEM  (cancellable thread)
+------------------------------------------------------------------------
+local function applyNoclip()
+    if not charValid() then return end
+    for _, p in ipairs(Char.Model:GetDescendants()) do
+        if p:IsA("BasePart") then p.CanCollide = false end
+    end
+end
+
+local function restoreNoclip()
+    if not charValid() then return end
+    for _, p in ipairs(Char.Model:GetDescendants()) do
+        if p:IsA("BasePart") then p.CanCollide = true end
+    end
+end
+
+local function startNoclip()
+    cancelThread("noclip")
+    Threads.noclip = task.spawn(function()
+        while State.Noclip do
+            applyNoclip()
+            task.wait(0.4)
+        end
+        restoreNoclip()
+        log("Noclip restored")
+    end)
+    log("Noclip started")
+end
+
+------------------------------------------------------------------------
+-- SPEED / JUMP
+------------------------------------------------------------------------
+local function applySpeed()
+    if not charValid() then return end
+    Char.Humanoid.WalkSpeed = State.Speed and CFG.WalkSpeed or CFG.NormalWalk
+end
+
+local function applyJump()
+    if not charValid() then return end
+    Char.Humanoid.JumpPower = State.JumpBoost and CFG.JumpPower or CFG.NormalJump
+end
+
+------------------------------------------------------------------------
+-- ESP SYSTEM
+------------------------------------------------------------------------
+local espObjects = {}
+
+local function removeESP(player)
+    local list = espObjects[player]
+    if list then
+        for _, obj in ipairs(list) do
+            if obj and obj.Parent then obj:Destroy() end
+        end
+    end
+    espObjects[player] = nil
+end
+
+local function addESP(player)
+    if player == LocalPlayer then return end
+    removeESP(player)
+
+    local ch = player.Character
+    if not ch then return end
+    local head = ch:FindFirstChild("Head")
+    if not head then return end
+
+    local hl = Instance.new("Highlight", ch)
+    hl.Name              = "_StudioESP"
+    hl.FillColor         = Color3.fromRGB(70,150,255)
+    hl.FillTransparency  = 0.72
+    hl.OutlineColor      = Color3.new(1,1,1)
+    hl.DepthMode         = Enum.HighlightDepthMode.AlwaysOnTop
+
+    local bb = Instance.new("BillboardGui", head)
+    bb.Name         = "_StudioESPBB"
+    bb.Size         = UDim2.fromOffset(160,34)
+    bb.StudsOffset  = Vector3.new(0,3,0)
+    bb.AlwaysOnTop  = true
+    bb.Adornee      = head
+
+    local lbl = Instance.new("TextLabel", bb)
+    lbl.Size               = UDim2.fromScale(1,1)
+    lbl.BackgroundTransparency = 1
+    lbl.Text               = player.DisplayName
+    lbl.TextColor3         = Color3.new(1,1,1)
+    lbl.TextStrokeTransparency = 0.15
+    lbl.TextSize           = 11
+    lbl.Font               = Enum.Font.GothamBold
+
+    espObjects[player] = {hl, bb}
+end
+
+local function enableESP()
+    for _, p in ipairs(Players:GetPlayers()) do addESP(p) end
+    log("ESP enabled")
+end
+
+local function disableESP()
+    for p in pairs(espObjects) do removeESP(p) end
+    log("ESP disabled")
+end
+
+------------------------------------------------------------------------
+-- TARGET SYSTEM
+------------------------------------------------------------------------
+local targetHL
+
+local function clearTarget()
+    if targetHL then targetHL:Destroy(); targetHL = nil end
+end
+
+local function findNearest()
+    if not charValid() then return nil, math.huge end
+    local best, bestD = nil, math.huge
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character then
+            local root = p.Character:FindFirstChild("HumanoidRootPart")
+            if root then
+                local d = (root.Position - Char.RootPart.Position).Magnitude
+                if d < bestD then bestD = d; best = p end
+            end
+        end
+    end
+    return best, bestD
+end
+
+local function updateTarget()
+    if not State.Target then return end
+    clearTarget()
+    local t, d = findNearest()
+    if t and t.Character then
+        local ok, err = pcall(function()
+            targetHL = Instance.new("Highlight", t.Character)
+            targetHL.FillColor        = Color3.fromRGB(255,190,40)
+            targetHL.FillTransparency = 0.65
+            targetHL.OutlineColor     = Color3.new(1,1,1)
+            targetHL.DepthMode        = Enum.HighlightDepthMode.AlwaysOnTop
+        end)
+        if ok then
+            setLoopStatus("target", "🎯 " .. t.DisplayName .. " • " .. math.floor(d) .. "st",
+                Color3.fromRGB(255,220,80))
+        else
+            logErr("updateTarget highlight", err)
+        end
+    end
+end
+
+local function startTargetLoop()
+    cancelThread("target")
+    Threads.target = task.spawn(function()
+        while State.Target do
+            updateTarget()
+            task.wait(1)
+        end
+        clearTarget()
+        log("Target loop stopped")
+    end)
+end
+
+------------------------------------------------------------------------
+-- AUTO HEAL
+------------------------------------------------------------------------
+local function startAutoHeal()
+    cancelThread("autoHeal")
+    Threads.autoHeal = task.spawn(function()
+        while State.AutoHeal do
+            if charValid() and Char.Humanoid.Health < Char.Humanoid.MaxHealth then
+                -- Client-side only. Will be overridden by server replication.
+                pcall(function() Char.Humanoid.Health = Char.Humanoid.MaxHealth end)
+            end
+            task.wait(0.5)
+        end
+        log("AutoHeal stopped")
+    end)
+    log("AutoHeal started (client-side only)")
+end
+
+------------------------------------------------------------------------
+-- GOD MODE  — CLIENT SIDE NOTE
+-- Roblox server owns Humanoid.Health replication.
+-- This sets health locally; server-authoritative damage overrides it.
+-- Mark in UI to avoid confusion.
+------------------------------------------------------------------------
+local function applyGodMode(on)
+    if not charValid() then return end
+    if on then
+        pcall(function()
+            Char.Humanoid.MaxHealth = 1e9
+            Char.Humanoid.Health    = 1e9
+        end)
+    else
+        pcall(function()
+            Char.Humanoid.MaxHealth = 100
+            Char.Humanoid.Health    = 100
+        end)
+    end
+end
+
+------------------------------------------------------------------------
+-- ANTI-AFK  (no VirtualInputManager — use legit method)
+-- Fires a small simulated camera rotation via LocalPlayer mouse.
+------------------------------------------------------------------------
+local function startAntiAFK()
+    cancelThread("antiAFK")
+    Threads.antiAFK = task.spawn(function()
+        while State.AntiAFK do
+            task.wait(CFG.AntiAFKDelay)
+            if State.AntiAFK then
+                -- Fire the Roblox idle-kick reset by toggling a seat
+                -- The only reliable client-side anti-AFK without exploit APIs
+                -- is to call the RemoteEvent Roblox uses internally — we can't.
+                -- Instead: apply a no-op humanoid state change which resets idle timer.
+                pcall(function()
+                    if charValid() then
+                        Char.Humanoid:ChangeState(Enum.HumanoidStateType.Running)
+                    end
+                end)
+                setLoopStatus("antiAFK", "🕹️ Anti-AFK ping", Color3.fromRGB(180,255,180))
+                log("Anti-AFK ping")
+            end
+        end
+        log("Anti-AFK stopped")
+    end)
+end
+
+------------------------------------------------------------------------
+-- AUTO FARM  (teleport to nearest tagged model)
+-- NOTE: depends entirely on the target game's object naming.
+-- Cannot interact with server-side logic.
+------------------------------------------------------------------------
+local FARM_TAGS = {"enemy","mob","npc","zombie","monster","boss","creature"}
+
+local function startAutoFarm()
+    cancelThread("autoFarm")
+    Threads.autoFarm = task.spawn(function()
+        while State.AutoFarm do
+            if charValid() then
+                local targets = {}
+                -- Snapshot once per tick — still a full scan but limited frequency
+                for _, obj in ipairs(workspace:GetDescendants()) do
+                    if obj:IsA("Model") and obj ~= Char.Model then
+                        local n = obj.Name:lower()
+                        for _, tag in ipairs(FARM_TAGS) do
+                            if n:find(tag) then
+                                local root = obj:FindFirstChild("HumanoidRootPart")
+                                    or obj:FindFirstChildOfClass("BasePart")
+                                if root then
+                                    table.insert(targets, root)
+                                end
+                                break
+                            end
+                        end
+                    end
+                end
+
+                if #targets > 0 and charValid() then
+                    -- Move to nearest
+                    local nearest, nearD = targets[1], math.huge
+                    for _, root in ipairs(targets) do
+                        local d = (root.Position - Char.RootPart.Position).Magnitude
+                        if d < nearD then nearD = d; nearest = root end
+                    end
+                    pcall(function()
+                        Char.RootPart.CFrame =
+                            nearest.CFrame * CFrame.new(0,0,3.5)
+                    end)
+                    setLoopStatus("autoFarm",
+                        "⚡ Farm — " .. #targets .. " targets",
+                        Color3.fromRGB(255,220,100))
+                else
+                    setLoopStatus("autoFarm", "⚡ Farm — no targets",
+                        Color3.fromRGB(200,200,100))
+                end
+            end
+            task.wait(CFG.AutoFarmDelay)
+        end
+        log("AutoFarm stopped")
+    end)
+end
+
+------------------------------------------------------------------------
+-- INFINITE COINS — CLIENT-SIDE ONLY
+-- leaderstats NumberValue/IntValue is owned by the server.
+-- Client writes are SILENTLY IGNORED by Roblox replication.
+-- This is left in as a development/testing aid but marked clearly.
+-- In a real game you must call a RemoteEvent your server validates.
+------------------------------------------------------------------------
+local function tryInfCoins()
+    local touched = 0
+    local ls = LocalPlayer:FindFirstChild("leaderstats")
+           or LocalPlayer:FindFirstChild("Data")
+           or LocalPlayer:FindFirstChild("PlayerData")
+    if not ls then
+        notify("No leaderstats found — game may use a different system")
+        return
+    end
+    for _, stat in ipairs(ls:GetChildren()) do
+        local n = stat.Name:lower()
+        if n:find("coin") or n:find("cash") or n:find("money")
+        or n:find("gem") or n:find("gold") or n:find("token")
+        or n:find("credit") or n:find("point") then
+            if stat:IsA("NumberValue") or stat:IsA("IntValue") then
+                -- This write is client-local; server will not persist it.
+                stat.Value = stat.Value + 1000000
+                touched = touched + 1
+                log("InfCoins: wrote to " .. stat.Name .. " (client-side only)")
+            end
+        end
+    end
+    if touched == 0 then
+        notify("No coin stats found in leaderstats")
+    else
+        notify("[CLIENT ONLY] +1M to " .. touched .. " stat(s) — server may override")
+    end
+end
+
+------------------------------------------------------------------------
+-- BUILD TABS
+------------------------------------------------------------------------
+
+-- ===== MOVEMENT =====
+makeSep(PanelMove, "── MOVEMENT ──", 1)
+
+makeToggle(PanelMove,"✈️","Fly",2, function(on)
+    State.Fly = on
+    if on then
+        if not startFly() then
+            State.Fly = false
+            setStatus("fly","✈️ Fly failed — no character", Color3.fromRGB(255,100,100))
+        else
+            setStatus("fly","✈️ Flying", Color3.fromRGB(80,255,120))
+        end
+    else
+        stopFly()
+        setStatus("","✓ Ready")
+    end
 end)
 
 makeSlider(PanelMove,"✈️ Fly Speed",CFG.MinFly,CFG.MaxFly,CFG.FlySpeed,3,function(v)
-	CFG.FlySpeed = v
+    CFG.FlySpeed = v
+    if State.Fly then
+        setLoopStatus("fly","✈️ Flying | Spd=" .. v, Color3.fromRGB(80,255,120))
+    end
 end)
 
--- Speed
-local SpeedBtn = makeToggle(PanelMove,"🏃","Speed",4, function(on)
-	State.Speed = on
-	if isValid() then
-		Humanoid.WalkSpeed = on and CFG.WalkSpeed or CFG.NormalSpeed
-	end
-	StatusLbl.Text = on and ("🏃 Speed="..CFG.WalkSpeed) or "🏃 Speed OFF"
+makeToggle(PanelMove,"🏃","Speed",4, function(on)
+    State.Speed = on
+    applySpeed()
+    setStatus("speed", on and ("🏃 Speed=" .. CFG.WalkSpeed) or "🏃 Speed OFF")
 end)
 
 makeSlider(PanelMove,"🏃 Walk Speed",CFG.MinSpeed,CFG.MaxSpeed,CFG.WalkSpeed,5,function(v)
-	CFG.WalkSpeed = v
-	if State.Speed and isValid() then Humanoid.WalkSpeed = v end
+    CFG.WalkSpeed = v
+    if State.Speed then applySpeed() end
 end)
 
--- Jump Boost
 makeToggle(PanelMove,"🦘","Jump Boost",6, function(on)
-	State.JumpBoost = on
-	if isValid() then
-		Humanoid.JumpPower = on and CFG.JumpPower or 50
-	end
-	StatusLbl.Text = on and ("🦘 Jump="..CFG.JumpPower) or "🦘 Jump OFF"
+    State.JumpBoost = on
+    applyJump()
+    setStatus("jump", on and ("🦘 Jump=" .. CFG.JumpPower) or "🦘 Jump OFF")
 end)
 
 makeSlider(PanelMove,"🦘 Jump Power",CFG.MinJump,CFG.MaxJump,CFG.JumpPower,7,function(v)
-	CFG.JumpPower = v
-	if State.JumpBoost and isValid() then Humanoid.JumpPower = v end
+    CFG.JumpPower = v
+    if State.JumpBoost then applyJump() end
 end)
 
--- Noclip
 makeToggle(PanelMove,"🧱","Noclip",8, function(on)
-	State.Noclip = on
-	StatusLbl.Text = on and "🧱 Noclip ON" or "🧱 Noclip OFF"
+    State.Noclip = on
+    if on then
+        startNoclip()
+        setStatus("noclip","🧱 Noclip ON")
+    else
+        cancelThread("noclip")
+        restoreNoclip()
+        setStatus("","✓ Ready")
+    end
 end)
 
---========================================================
--- TAB: COMBAT
---========================================================
-makeSectionLabel(PanelCombat,"── COMBAT ──",1)
+-- ===== COMBAT =====
+makeSep(PanelCombat,"── COMBAT ──",1)
 
--- God Mode
-makeToggle(PanelCombat,"🛡️","God Mode",2, function(on)
-	State.GodMode = on
-	if isValid() then
-		Humanoid.MaxHealth = on and CFG.GodHealth or 100
-		Humanoid.Health    = on and CFG.GodHealth or 100
-	end
-	StatusLbl.Text = on and "🛡️ God Mode ON" or "🛡️ God Mode OFF"
-	notify(on and "God Mode: ON" or "God Mode: OFF")
+makeToggle(PanelCombat,"🛡️","God Mode [CLIENT]",2, function(on)
+    State.GodMode = on
+    applyGodMode(on)
+    setStatus("god", on
+        and "🛡️ God ON (client-side, server dmg overrides)"
+        or  "🛡️ God OFF",
+        on and Color3.fromRGB(255,220,80) or Color3.fromRGB(80,255,120))
+    notify(on and "God Mode ON (client only)" or "God Mode OFF")
 end)
 
--- Auto Heal
-makeToggle(PanelCombat,"💊","Auto Heal",3, function(on)
-	State.AutoHeal = on
-	if on then
-		autoHealThread = task.spawn(function()
-			while State.AutoHeal do
-				if isValid() and Humanoid.Health < Humanoid.MaxHealth then
-					Humanoid.Health = Humanoid.MaxHealth
-				end
-				task.wait(0.5)
-			end
-		end)
-	end
-	StatusLbl.Text = on and "💊 Auto Heal ON" or "💊 Auto Heal OFF"
+makeToggle(PanelCombat,"💊","Auto Heal [CLIENT]",3, function(on)
+    State.AutoHeal = on
+    if on then
+        startAutoHeal()
+        setStatus("heal","💊 Auto Heal ON (client-side)")
+    else
+        cancelThread("autoHeal")
+        setStatus("","✓ Ready")
+    end
 end)
 
--- ESP
 makeToggle(PanelCombat,"👁️","ESP",4, function(on)
-	State.ESP = on
-	if on then enableESP() else disableESP() end
+    State.ESP = on
+    if on then enableESP() else disableESP() end
+    setStatus("esp", on and "👁️ ESP ON" or "👁️ ESP OFF")
 end)
 
--- Target
 makeToggle(PanelCombat,"🎯","Target Lock",5, function(on)
-	State.Target = on
-	if on then
-		task.spawn(function()
-			while State.Target do
-				updateTarget(); task.wait(0.8)
-			end
-		end)
-	else
-		clearTarget()
-	end
+    State.Target = on
+    if on then
+        startTargetLoop()
+        setStatus("target","🎯 Target locking...")
+    else
+        cancelThread("target")
+        clearTarget()
+        setStatus("","✓ Ready")
+    end
 end)
 
--- Health monitor
 makeToggle(PanelCombat,"❤️","Health Display",6, function(on)
-	State.Health = on
-	if healthConnection then healthConnection:Disconnect() end
-	if on and isValid() then
-		healthConnection = Humanoid.HealthChanged:Connect(function()
-			StatusLbl.Text = "❤️ "..math.floor(Humanoid.Health).."/"..math.floor(Humanoid.MaxHealth)
-		end)
-	end
+    State.HealthDisp = on
+    -- wire/unwire per-character connection
+    if Char.Conns.health then
+        Char.Conns.health:Disconnect()
+        Char.Conns.health = nil
+    end
+    if on and charValid() then
+        Char.Conns.health = Char.Humanoid.HealthChanged:Connect(function()
+            if State.HealthDisp then
+                setLoopStatus("health",
+                    "❤️ " .. math.floor(Char.Humanoid.Health)
+                    .. "/" .. math.floor(Char.Humanoid.MaxHealth),
+                    Color3.fromRGB(255,120,120))
+            end
+        end)
+        setStatus("health",
+            "❤️ " .. math.floor(Char.Humanoid.Health)
+            .. "/" .. math.floor(Char.Humanoid.MaxHealth),
+            Color3.fromRGB(255,120,120))
+    else
+        setStatus("","✓ Ready")
+    end
 end)
 
--- Kill Aura placeholder (shows closest)
-makeActionBtn(PanelCombat,"💥","Show Closest Player Info",7,function()
-	local t,d = findNearest()
-	if t then
-		notify("Nearest: "..t.Name.." | "..math.floor(d).." studs")
-	else
-		notify("No players nearby")
-	end
+makeActionBtn(PanelCombat,"📡","Nearest Player Info",7, function()
+    local t, d = findNearest()
+    if t then
+        notify(t.Name .. " @ " .. math.floor(d) .. " studs")
+    else
+        notify("No other players found")
+    end
 end)
 
---========================================================
--- TAB: FARM
---========================================================
-makeSectionLabel(PanelFarm,"── AUTO FARM ──",1)
+-- ===== FARM =====
+makeSep(PanelFarm,"── FARM ──",1)
 
--- Auto Collect
-makeToggle(PanelFarm,"🔄","Auto Collect",2, function(on)
-	State.AutoCollect = on
-	if on then
-		farmThread = task.spawn(function()
-			while State.AutoCollect do
-				-- Touch all parts tagged as collectibles/coins/etc
-				if isValid() then
-					for _, obj in ipairs(workspace:GetDescendants()) do
-						if obj:IsA("BasePart") then
-							local n = obj.Name:lower()
-							if n:find("coin") or n:find("gem") or n:find("cash")
-							or n:find("collect") or n:find("orb") or n:find("drop")
-							or n:find("pickup") or n:find("item") or n:find("reward") then
-								safe(function()
-									local touching = Instance.new("Part")
-									touching.CanCollide = false
-									touching.Anchored = true
-									touching.Transparency = 1
-									touching.Size = Vector3.new(1,1,1)
-									touching.CFrame = obj.CFrame
-									touching.Parent = workspace
-									task.wait()
-									touching:Destroy()
-								end)
-							end
-						end
-					end
-				end
-				task.wait(CFG.AutoFarmDelay)
-			end
-		end)
-	end
-	StatusLbl.Text = on and "🔄 Auto Collect ON" or "🔄 Collect OFF"
+-- Auto Collect — honest note
+makeSep(PanelFarm,"⚠ Requires game to have named parts",2)
+
+makeToggle(PanelFarm,"⚡","Auto Farm (NPC TP)",3, function(on)
+    State.AutoFarm = on
+    if on then
+        startAutoFarm()
+        setStatus("farm","⚡ Auto Farm scanning...")
+    else
+        cancelThread("autoFarm")
+        setStatus("","✓ Ready")
+    end
 end)
 
--- Infinite Coins (leaderstats injection)
-makeToggle(PanelFarm,"💰","Infinite Coins",3, function(on)
-	State.InfCoins = on
-	if on then
-		coinThread = task.spawn(function()
-			while State.InfCoins do
-				safe(function()
-					-- Try multiple common leaderstats formats
-					local ls = LocalPlayer:FindFirstChild("leaderstats")
-						or LocalPlayer:FindFirstChild("Data")
-						or LocalPlayer:FindFirstChild("PlayerData")
-					if ls then
-						for _, stat in ipairs(ls:GetChildren()) do
-							local n = stat.Name:lower()
-							if n:find("coin") or n:find("cash") or n:find("money")
-							or n:find("gem") or n:find("gold") or n:find("token")
-							or n:find("credit") or n:find("point") or n:find("buck") then
-								if stat:IsA("NumberValue") or stat:IsA("IntValue") then
-									stat.Value = stat.Value + CFG.InfCoinsAmount
-								end
-							end
-						end
-					end
-				end)
-				task.wait(CFG.CoinFarmDelay)
-			end
-		end)
-	else
-		if coinThread then task.cancel(coinThread) end
-	end
-	StatusLbl.Text = on and "💰 Inf Coins ON" or "💰 Coins OFF"
-	notify(on and "Infinite Coins: ON" or "Infinite Coins: OFF")
+makeSlider(PanelFarm,"⏱️ Farm Delay (ms)",200,3000,math.floor(CFG.AutoFarmDelay*1000),4,function(v)
+    CFG.AutoFarmDelay = v / 1000
 end)
 
-makeSlider(PanelFarm,"💰 Coins/Tick",100,10000000,CFG.InfCoinsAmount,4,function(v)
-	CFG.InfCoinsAmount = v
+makeActionBtn(PanelFarm,"💰","Try +1M Coins [CLIENT ONLY]",5, function()
+    tryInfCoins()
 end)
 
--- Auto Farm (generic approach via proximity)
-makeToggle(PanelFarm,"⚡","Auto Farm",5, function(on)
-	State.AutoFarm = on
-	if on then
-		task.spawn(function()
-			while State.AutoFarm do
-				if isValid() then
-					-- Walk toward nearest mob/part named "Enemy"/"NPC"/"Mob"
-					for _, obj in ipairs(workspace:GetDescendants()) do
-						if not State.AutoFarm then break end
-						local n = obj.Name:lower()
-						if (n:find("enemy") or n:find("mob") or n:find("npc") or n:find("zombie")
-						or n:find("monster") or n:find("boss")) and obj:IsA("Model") then
-							local root = obj:FindFirstChild("HumanoidRootPart")
-								or obj:FindFirstChildOfClass("BasePart")
-							if root and isValid() then
-								RootPart.CFrame = root.CFrame * CFrame.new(0,0,3.5)
-								task.wait(0.4)
-							end
-						end
-					end
-				end
-				task.wait(CFG.AutoFarmDelay)
-			end
-		end)
-	end
-	StatusLbl.Text = on and "⚡ Auto Farm ON" or "⚡ Farm OFF"
+-- ===== MISC =====
+makeSep(PanelMisc,"── MISC ──",1)
+
+makeToggle(PanelMisc,"🕹️","Anti-AFK",2, function(on)
+    State.AntiAFK = on
+    if on then
+        startAntiAFK()
+        setStatus("afk","🕹️ Anti-AFK ON")
+    else
+        cancelThread("antiAFK")
+        setStatus("","✓ Ready")
+    end
 end)
 
-makeSlider(PanelFarm,"⏱️ Farm Delay (ms)",50,2000,CFG.AutoFarmDelay*1000,6,function(v)
-	CFG.AutoFarmDelay = v/1000
-end)
-
---========================================================
--- TAB: MISC
---========================================================
-makeSectionLabel(PanelMisc,"── MISC ──",1)
-
--- Anti AFK
-makeToggle(PanelMisc,"🕹️","Anti AFK",2, function(on)
-	State.AntiAFK = on
-	if on then
-		afkThread = task.spawn(function()
-			while State.AntiAFK do
-				task.wait(CFG.AntiAFKDelay)
-				if State.AntiAFK then
-					safe(function()
-						-- Simulate tiny movement to prevent AFK kick
-						VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
-						task.wait(0.1)
-						VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
-					end)
-					-- Also fire the AFK event directly if present
-					safe(function() LocalPlayer:SetAttribute("LastInput", os.time()) end)
-				end
-			end
-		end)
-	else
-		if afkThread then task.cancel(afkThread) end
-	end
-	StatusLbl.Text = on and "🕹️ Anti-AFK ON" or "🕹️ AFK OFF"
-end)
-
--- Full Bright
 makeToggle(PanelMisc,"🌟","Full Bright",3, function(on)
-	local lighting = game:GetService("Lighting")
-	if on then
-		lighting.Brightness    = 10
-		lighting.ClockTime     = 14
-		lighting.FogEnd        = 1e9
-		lighting.GlobalShadows = false
-	else
-		lighting.Brightness    = 1
-		lighting.ClockTime     = 14
-		lighting.FogEnd        = 10000
-		lighting.GlobalShadows = true
-	end
-	StatusLbl.Text = on and "🌟 Full Bright ON" or "🌟 Bright OFF"
+    State.FullBright = on
+    if on then
+        Lighting.Brightness    = 10
+        Lighting.ClockTime     = 14
+        Lighting.FogEnd        = 1e9
+        Lighting.GlobalShadows = false
+        setStatus("bright","🌟 Full Bright ON")
+    else
+        Lighting.Brightness    = CFG.OrigBrightness
+        Lighting.ClockTime     = CFG.OrigClockTime
+        Lighting.FogEnd        = CFG.OrigFogEnd
+        Lighting.GlobalShadows = CFG.OrigGlobalShadows
+        setStatus("","✓ Lighting restored")
+    end
 end)
 
--- FOV Changer
-makeSlider(PanelMisc,"🔭 FOV",60,120,70,4,function(v)
-	local cam = workspace.CurrentCamera
-	if cam then cam.FieldOfView = v end
+makeSlider(PanelMisc,"🔭 FOV",60,120,CFG.FovDefault,4, function(v)
+    local cam = workspace.CurrentCamera
+    if cam then cam.FieldOfView = v end
 end)
 
--- Rejoin
-makeActionBtn(PanelMisc,"🔄","Rejoin Server",5,function()
-	local teleportService = game:GetService("TeleportService")
-	teleportService:Teleport(game.PlaceId, LocalPlayer)
+makeActionBtn(PanelMisc,"🔄","Rejoin",5, function()
+    local ok, err = pcall(function()
+        game:GetService("TeleportService"):Teleport(game.PlaceId, LocalPlayer)
+    end)
+    if not ok then
+        notify("Rejoin failed: " .. tostring(err))
+        logErr("Rejoin", err)
+    end
 end)
 
--- Copy User ID
-makeActionBtn(PanelMisc,"📋","Copy UserID",6,function()
-	notify("UserID: "..tostring(LocalPlayer.UserId))
+makeActionBtn(PanelMisc,"🪪","Show UserID",6, function()
+    notify("UserID: " .. tostring(LocalPlayer.UserId))
+    log("UserID: " .. LocalPlayer.UserId)
 end)
 
--- Time display
-makeActionBtn(PanelMisc,"⏰","Show Server Age",7,function()
-	notify("Server Age: "..math.floor(workspace.DistributedGameTime).."s")
+makeActionBtn(PanelMisc,"⏰","Server Age",7, function()
+    local age = math.floor(workspace.DistributedGameTime)
+    notify("Server Age: " .. age .. "s (" .. math.floor(age/60) .. "m)")
 end)
 
---========================================================
--- TAB: TELEPORT
---========================================================
-makeSectionLabel(PanelTP,"── TELEPORT ──",1)
+-- ===== TELEPORT =====
+makeSep(PanelTP,"── TELEPORT ──",1)
 
--- TP to spawn
-makeActionBtn(PanelTP,"🏠","Teleport to Spawn",2,function()
-	if isValid() then
-		local spawn = workspace:FindFirstChildOfClass("SpawnLocation")
-			or workspace:FindFirstChild("Spawn")
-		if spawn then
-			RootPart.CFrame = spawn.CFrame + Vector3.new(0,5,0)
-			StatusLbl.Text = "🏠 Teleported to Spawn"
-		else
-			notify("No SpawnLocation found")
-		end
-	end
+makeActionBtn(PanelTP,"🏠","TP to Spawn",2, function()
+    if not charValid() then notify("No character"); return end
+    local spawn = workspace:FindFirstChildOfClass("SpawnLocation")
+    if spawn then
+        Char.RootPart.CFrame = spawn.CFrame + Vector3.new(0,5,0)
+        setStatus("tp","🏠 Teleported to Spawn")
+    else
+        notify("No SpawnLocation found in Workspace")
+    end
 end)
 
--- TP to nearest player
-makeActionBtn(PanelTP,"👤","TP to Nearest Player",3,function()
-	local t,d = findNearest()
-	if t and t.Character then
-		local root = t.Character:FindFirstChild("HumanoidRootPart")
-		if root and isValid() then
-			RootPart.CFrame = root.CFrame * CFrame.new(0,0,4)
-			StatusLbl.Text = "👤 TP'd to "..t.Name
-			notify("Teleported to "..t.Name)
-		end
-	else
-		notify("No players to TP to")
-	end
+makeActionBtn(PanelTP,"👤","TP to Nearest",3, function()
+    if not charValid() then notify("No character"); return end
+    local t, _ = findNearest()
+    if t and t.Character then
+        local root = t.Character:FindFirstChild("HumanoidRootPart")
+        if root then
+            Char.RootPart.CFrame = root.CFrame * CFrame.new(0,0,4)
+            notify("Teleported to " .. t.Name)
+            setStatus("tp","👤 TP → " .. t.Name)
+        end
+    else
+        notify("No players to teleport to")
+    end
 end)
 
--- TP to cursor (PC) / fixed position
-makeActionBtn(PanelTP,"📍","TP to Camera LookAt",4,function()
-	if isValid() then
-		local cam = workspace.CurrentCamera
-		local ray = cam:ScreenPointToRay(cam.ViewportSize.X/2, cam.ViewportSize.Y/2)
-		local result = workspace:Raycast(ray.Origin, ray.Direction * 500)
-		if result then
-			RootPart.CFrame = CFrame.new(result.Position + Vector3.new(0,3,0))
-			StatusLbl.Text = "📍 TP'd to target"
-		else
-			notify("No surface found")
-		end
-	end
+makeActionBtn(PanelTP,"📍","TP to Camera Target",4, function()
+    if not charValid() then notify("No character"); return end
+    local cam = workspace.CurrentCamera
+    local vp  = cam.ViewportSize
+    local ray  = cam:ScreenPointToRay(vp.X/2, vp.Y/2)
+
+    -- Exclude own character
+    local params = RaycastParams.new()
+    params.FilterType        = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {Char.Model}
+
+    local result = workspace:Raycast(ray.Origin, ray.Direction * 500, params)
+    if result then
+        Char.RootPart.CFrame = CFrame.new(result.Position + Vector3.new(0,3,0))
+        setStatus("tp","📍 TP to look target")
+    else
+        notify("No surface in view — aim at something")
+    end
 end)
 
--- Loop through all players
-makeSectionLabel(PanelTP,"── PLAYER LIST ──",5)
+makeSep(PanelTP,"── PLAYER LIST ──",5)
+
+local playerListStart = 10
 
 local function refreshPlayerList()
-	-- Clear old buttons (order >= 10)
-	for _, child in ipairs(PanelTP:GetChildren()) do
-		if child.LayoutOrder >= 10 then child:Destroy() end
-	end
-	local order = 10
-	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= LocalPlayer then
-			local plrBtn = makeActionBtn(PanelTP, "👤", plr.Name, order, function()
-				if isValid() and plr.Character then
-					local root = plr.Character:FindFirstChild("HumanoidRootPart")
-					if root then
-						RootPart.CFrame = root.CFrame * CFrame.new(0,0,4)
-						notify("TP'd to "..plr.Name)
-					end
-				end
-			end)
-			order = order + 1
-		end
-	end
+    for _, child in ipairs(PanelTP:GetChildren()) do
+        if child.LayoutOrder >= playerListStart then
+            child:Destroy()
+        end
+    end
+    local order = playerListStart
+    local list  = Players:GetPlayers()
+    if #list <= 1 then
+        local none = Instance.new("TextLabel", PanelTP)
+        none.Size               = UDim2.new(1,-4,0,30)
+        none.BackgroundColor3   = Color3.fromRGB(30,34,50)
+        none.Text               = "No other players"
+        none.TextColor3         = Color3.fromRGB(160,160,160)
+        none.TextSize           = 11
+        none.Font               = Enum.Font.Gotham
+        none.LayoutOrder        = order
+        Instance.new("UICorner",none).CornerRadius = UDim.new(0,8)
+        return
+    end
+    for _, plr in ipairs(list) do
+        if plr ~= LocalPlayer then
+            local captured = plr
+            makeActionBtn(PanelTP,"👤", plr.Name, order, function()
+                if not charValid() then notify("No character"); return end
+                if captured.Character then
+                    local root = captured.Character:FindFirstChild("HumanoidRootPart")
+                    if root then
+                        Char.RootPart.CFrame = root.CFrame * CFrame.new(0,0,4)
+                        notify("TP'd to " .. captured.Name)
+                    end
+                else
+                    notify(captured.Name .. " has no character")
+                end
+            end)
+            order = order + 1
+        end
+    end
 end
 
-makeActionBtn(PanelTP,"🔃","Refresh Player List",6,function()
-	refreshPlayerList()
-	StatusLbl.Text = "🔃 List refreshed"
-end)
+makeActionBtn(PanelTP,"🔃","Refresh List",6, refreshPlayerList)
 refreshPlayerList()
 
---========================================================
--- FLY SYSTEM
---========================================================
-local FlyControls = Instance.new("Frame", Gui)
-FlyControls.Size            = UDim2.fromOffset(130,100)
-FlyControls.Position        = UDim2.new(1,-145,1,-115)
-FlyControls.BackgroundTransparency = 1
-FlyControls.Visible         = false
-
-local function flyBtn(txt, x, y, color)
-	local b = Instance.new("TextButton", FlyControls)
-	b.Size            = UDim2.fromOffset(58,42)
-	b.Position        = UDim2.fromOffset(x,y)
-	b.BackgroundColor3= color
-	b.Text            = txt
-	b.TextColor3      = Color3.new(1,1,1)
-	b.TextSize        = 20
-	b.Font            = Enum.Font.GothamBold
-	Instance.new("UICorner",b).CornerRadius = UDim.new(0,8)
-
-	local function stroke() Instance.new("UIStroke",b).Thickness=1.5 end
-	stroke()
-	return b
-end
-
-local UpBtn   = flyBtn("▲", 36, 0,  Color3.fromRGB(45,165,90))
-local DownBtn = flyBtn("▼", 36, 52, Color3.fromRGB(175,70,70))
-
-local function hold(btn, cb)
-	btn.InputBegan:Connect(function(inp)
-		if inp.UserInputType==Enum.UserInputType.Touch
-		or inp.UserInputType==Enum.UserInputType.MouseButton1 then
-			cb(true)
-		end
-	end)
-	btn.InputEnded:Connect(function(inp)
-		if inp.UserInputType==Enum.UserInputType.Touch
-		or inp.UserInputType==Enum.UserInputType.MouseButton1 then
-			cb(false)
-		end
-	end)
-end
-
-hold(UpBtn,   function(v) movingUp   = v end)
-hold(DownBtn, function(v) movingDown = v end)
-
-function stopFly()
-	if flyConnection then flyConnection:Disconnect(); flyConnection=nil end
-	if flyVelocity  then flyVelocity:Destroy();  flyVelocity=nil  end
-	if flyAttachment then flyAttachment:Destroy(); flyAttachment=nil end
-	movingUp=false; movingDown=false
-	FlyControls.Visible=false
-	if Humanoid then Humanoid.AutoRotate=true end
-end
-
-function startFly()
-	if not getChar() then return end
-	stopFly()
-
-	flyAttachment = Instance.new("Attachment", RootPart)
-	flyVelocity   = Instance.new("LinearVelocity", RootPart)
-	flyVelocity.Attachment0    = flyAttachment
-	flyVelocity.RelativeTo     = Enum.ActuatorRelativeTo.World
-	flyVelocity.MaxForce       = math.huge
-	flyVelocity.VectorVelocity = Vector3.zero
-
-	Humanoid.AutoRotate = false
-	FlyControls.Visible = true
-
-	flyConnection = RunService.RenderStepped:Connect(function()
-		if not State.Fly or not isValid() then return end
-		local vert = (movingUp and 1 or 0) + (movingDown and -1 or 0)
-		flyVelocity.VectorVelocity = Humanoid.MoveDirection * CFG.FlySpeed
-			+ Vector3.new(0, vert * CFG.FlySpeed, 0)
-	end)
-end
-
---========================================================
--- ESP SYSTEM
---========================================================
-function removeESP(player)
-	local obj = espObjects[player]
-	if obj then
-		for _, v in ipairs(obj) do
-			if v and v.Parent then v:Destroy() end
-		end
-	end
-	espObjects[player] = nil
-end
-
-function addESP(player)
-	if player == LocalPlayer then return end
-	removeESP(player)
-	local ch = player.Character
-	if not ch then return end
-	local head = ch:FindFirstChild("Head")
-	if not head then return end
-
-	local hl = Instance.new("Highlight", ch)
-	hl.Name              = "SPESP"
-	hl.FillColor         = Color3.fromRGB(70,150,255)
-	hl.FillTransparency  = 0.72
-	hl.OutlineColor      = Color3.new(1,1,1)
-	hl.DepthMode         = Enum.HighlightDepthMode.AlwaysOnTop
-
-	local bb = Instance.new("BillboardGui", head)
-	bb.Size          = UDim2.fromOffset(160,34)
-	bb.StudsOffset   = Vector3.new(0,3,0)
-	bb.AlwaysOnTop   = true
-
-	local lbl = Instance.new("TextLabel", bb)
-	lbl.Size               = UDim2.fromScale(1,1)
-	lbl.BackgroundTransparency = 1
-	lbl.Text               = player.DisplayName
-	lbl.TextColor3         = Color3.new(1,1,1)
-	lbl.TextStrokeTransparency = 0.15
-	lbl.TextSize           = 11
-	lbl.Font               = Enum.Font.GothamBold
-
-	espObjects[player] = {hl, bb}
-end
-
-function enableESP()
-	for _, p in ipairs(Players:GetPlayers()) do addESP(p) end
-	StatusLbl.Text = "👁️ ESP ON"
-end
-
-function disableESP()
-	for p in pairs(espObjects) do removeESP(p) end
-	StatusLbl.Text = "👁️ ESP OFF"
-end
-
---========================================================
--- TARGET SYSTEM
---========================================================
-function clearTarget()
-	if targetHighlight then
-		targetHighlight:Destroy()
-		targetHighlight = nil
-	end
-end
-
-function findNearest()
-	if not isValid() then return nil, nil end
-	local best, dist = nil, math.huge
-	for _, p in ipairs(Players:GetPlayers()) do
-		if p ~= LocalPlayer and p.Character then
-			local root = p.Character:FindFirstChild("HumanoidRootPart")
-			if root then
-				local d = (root.Position - RootPart.Position).Magnitude
-				if d < dist then dist=d; best=p end
-			end
-		end
-	end
-	return best, dist
-end
-
-function updateTarget()
-	if not State.Target then return end
-	clearTarget()
-	local t,d = findNearest()
-	if t and t.Character then
-		targetHighlight = Instance.new("Highlight", t.Character)
-		targetHighlight.FillColor       = Color3.fromRGB(255,190,40)
-		targetHighlight.FillTransparency= 0.65
-		targetHighlight.OutlineColor    = Color3.new(1,1,1)
-		targetHighlight.DepthMode       = Enum.HighlightDepthMode.AlwaysOnTop
-		StatusLbl.Text = "🎯 "..t.DisplayName.." • "..math.floor(d).."st"
-	end
-end
-
---========================================================
--- MINIMIZE / CLOSE / REOPEN
---========================================================
-local minimized = false
-local NormSize  = UDim2.fromOffset(250,420)
-local MiniSize  = UDim2.fromOffset(250,42)
-
-MinBtn.Activated:Connect(function()
-	minimized = not minimized
-	ContentArea.Visible = not minimized
-	TabBar.Visible      = not minimized
-	StatusBar.Visible   = not minimized
-	local sz = minimized and MiniSize or NormSize
-	TweenService:Create(Main, TweenInfo.new(0.18,Enum.EasingStyle.Quad), {Size=sz}):Play()
-	MinBtn.Text = minimized and "+" or "—"
-end)
-
-local Reopen = Instance.new("TextButton", Gui)
-Reopen.Size            = UDim2.fromOffset(44,44)
-Reopen.Position        = UDim2.new(0,10,0.5,-22)
-Reopen.BackgroundColor3= Color3.fromRGB(22,32,60)
-Reopen.Text            = "🛠"
-Reopen.TextSize        = 20
-Reopen.Font            = Enum.Font.GothamBold
-Reopen.TextColor3      = Color3.new(1,1,1)
-Instance.new("UICorner",Reopen).CornerRadius = UDim.new(1,0)
-Instance.new("UIStroke",Reopen).Color = Color3.fromRGB(80,140,255)
-
-CloseBtn.Activated:Connect(function()
-	Main.Visible = false; Shadow.Visible = false
-	FlyControls.Visible = false
-end)
-
-Reopen.Activated:Connect(function()
-	Main.Visible   = not Main.Visible
-	Shadow.Visible = Main.Visible
-	FlyControls.Visible = Main.Visible and State.Fly
-end)
-
---========================================================
--- PLAYER EVENTS
---========================================================
+------------------------------------------------------------------------
+-- PLAYER LIFECYCLE EVENTS  (ESP + player list)
+------------------------------------------------------------------------
 Players.PlayerAdded:Connect(function(p)
-	refreshPlayerList()
-	p.CharacterAdded:Connect(function()
-		task.wait(0.3)
-		if State.ESP then addESP(p) end
-	end)
+    task.delay(0.5, refreshPlayerList)
+    p.CharacterAdded:Connect(function()
+        task.wait(0.3)
+        if State.ESP then addESP(p) end
+    end)
 end)
 
 Players.PlayerRemoving:Connect(function(p)
-	removeESP(p)
-	task.delay(0.5, refreshPlayerList)
+    removeESP(p)
+    task.delay(0.5, refreshPlayerList)
 end)
 
---========================================================
--- RESPAWN HANDLING
---========================================================
-LocalPlayer.CharacterAdded:Connect(function(ch)
-	if flyConnection then flyConnection:Disconnect(); flyConnection=nil end
-	task.wait(0.25)
-	Character  = ch
-	Humanoid   = ch:WaitForChild("Humanoid",10)
-	RootPart   = ch:WaitForChild("HumanoidRootPart",10)
-	if not isValid() then return end
+-- Wire existing players' CharacterAdded
+for _, p in ipairs(Players:GetPlayers()) do
+    if p ~= LocalPlayer then
+        p.CharacterAdded:Connect(function()
+            task.wait(0.3)
+            if State.ESP then addESP(p) end
+        end)
+    end
+end
 
-	if State.Speed      then Humanoid.WalkSpeed  = CFG.WalkSpeed  end
-	if State.JumpBoost  then Humanoid.JumpPower  = CFG.JumpPower  end
-	if State.GodMode    then Humanoid.MaxHealth  = CFG.GodHealth
-		Humanoid.Health = CFG.GodHealth end
-	if State.Fly        then task.wait(0.1); startFly() end
-	if State.Health     then
-		if healthConnection then healthConnection:Disconnect() end
-		healthConnection = Humanoid.HealthChanged:Connect(function()
-			StatusLbl.Text = "❤️ "..math.floor(Humanoid.Health).."/"..math.floor(Humanoid.MaxHealth)
-		end)
-	end
-	if State.Target     then task.wait(0.2); updateTarget() end
-	StatusLbl.Text = "✓ Respawned — States Restored"
+------------------------------------------------------------------------
+-- CHARACTER LIFECYCLE  (single handler, restores all features)
+------------------------------------------------------------------------
+local function onCharacterAdded(newChar)
+    -- Stop fly cleanly before changing references
+    if State.Fly then
+        disconnectConn("flyConn")
+        if flyVelocity   then flyVelocity:Destroy();  flyVelocity   = nil end
+        if flyAttachment then flyAttachment:Destroy(); flyAttachment = nil end
+        FlyControls.Visible = false
+    end
+
+    -- Disconnect old per-character connections
+    for key, conn in pairs(Char.Conns) do
+        if typeof(conn) == "RBXScriptConnection" then
+            conn:Disconnect()
+        end
+        Char.Conns[key] = nil
+    end
+
+    -- Wait for character to be fully loaded
+    task.wait(0.3)
+
+    Char.Model    = newChar
+    Char.Humanoid = newChar:WaitForChild("Humanoid", 10)
+    Char.RootPart = newChar:WaitForChild("HumanoidRootPart", 10)
+
+    if not charValid() then
+        warn2("CharacterAdded: character invalid after wait")
+        return
+    end
+
+    log("Character loaded — restoring features")
+
+    -- Restore features that require a live character
+    if State.Speed      then applySpeed()     end
+    if State.JumpBoost  then applyJump()      end
+    if State.GodMode    then applyGodMode(true) end
+    if State.Noclip     then startNoclip()    end
+
+    if State.Fly then
+        task.wait(0.1)
+        startFly()
+    end
+
+    if State.HealthDisp then
+        Char.Conns.health = Char.Humanoid.HealthChanged:Connect(function()
+            if State.HealthDisp then
+                setLoopStatus("health",
+                    "❤️ " .. math.floor(Char.Humanoid.Health)
+                    .. "/" .. math.floor(Char.Humanoid.MaxHealth),
+                    Color3.fromRGB(255,120,120))
+            end
+        end)
+    end
+
+    setStatus("","✓ Respawned — features restored")
+    log("Respawn restore complete")
+end
+
+LocalPlayer.CharacterAdded:Connect(onCharacterAdded)
+
+-- Initialise with the already-loaded character (if any)
+if LocalPlayer.Character then
+    task.spawn(onCharacterAdded, LocalPlayer.Character)
+end
+
+------------------------------------------------------------------------
+-- MINIMIZE / CLOSE / REOPEN
+------------------------------------------------------------------------
+local minimized = false
+local FULL_SIZE = UDim2.fromOffset(250,420)
+local MINI_SIZE = UDim2.fromOffset(250,42)
+
+MinBtn.Activated:Connect(function()
+    minimized = not minimized
+    ContentArea.Visible = not minimized
+    TabBar.Visible      = not minimized
+    StatusBar.Visible   = not minimized
+    TweenService:Create(Main,
+        TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        { Size = minimized and MINI_SIZE or FULL_SIZE }
+    ):Play()
+    MinBtn.Text = minimized and "+" or "—"
 end)
 
---========================================================
--- NOCLIP (PERIODIC)
---========================================================
-task.spawn(function()
-	while true do
-		if State.Noclip and isValid() then
-			for _, p in ipairs(Character:GetDescendants()) do
-				if p:IsA("BasePart") then p.CanCollide=false end
-			end
-		end
-		task.wait(0.4)
-	end
+local ReopenBtn = Instance.new("TextButton", ScreenGui)
+ReopenBtn.Size            = UDim2.fromOffset(44,44)
+ReopenBtn.Position        = UDim2.new(0,10, 0.5,-22)
+ReopenBtn.BackgroundColor3= Color3.fromRGB(22,32,60)
+ReopenBtn.Text            = "🛠"
+ReopenBtn.TextSize        = 20
+ReopenBtn.Font            = Enum.Font.GothamBold
+ReopenBtn.TextColor3      = Color3.new(1,1,1)
+ReopenBtn.ZIndex          = 5
+Instance.new("UICorner",  ReopenBtn).CornerRadius = UDim.new(1,0)
+Instance.new("UIStroke",  ReopenBtn).Color = Color3.fromRGB(80,140,255)
+
+CloseBtn.Activated:Connect(function()
+    Main.Visible        = false
+    Shadow.Visible      = false
+    FlyControls.Visible = false
 end)
 
---========================================================
+ReopenBtn.Activated:Connect(function()
+    Main.Visible   = not Main.Visible
+    Shadow.Visible = Main.Visible
+    if not Main.Visible then
+        FlyControls.Visible = false
+    elseif State.Fly then
+        FlyControls.Visible = true
+    end
+end)
+
+------------------------------------------------------------------------
 -- CLEANUP
---========================================================
-script.Destroying:Connect(function()
-	State.Fly=false; State.Target=false; State.ESP=false
-	stopFly()
-	if healthConnection then healthConnection:Disconnect() end
-	for p in pairs(espObjects) do removeESP(p) end
-	clearTarget()
-	if Gui then Gui:Destroy() end
+------------------------------------------------------------------------
+ScreenGui.Destroying:Connect(function()
+    -- Cancel all threads
+    for key in pairs(Threads) do
+        if type(Threads[key]) == "thread" then
+            pcall(task.cancel, Threads[key])
+        elseif typeof(Threads[key]) == "RBXScriptConnection" then
+            Threads[key]:Disconnect()
+        end
+        Threads[key] = nil
+    end
+
+    -- Disconnect character connections
+    for _, conn in pairs(Char.Conns) do
+        if typeof(conn) == "RBXScriptConnection" then conn:Disconnect() end
+    end
+
+    -- Restore fly
+    stopFly()
+
+    -- Restore lighting if full bright was on
+    if State.FullBright then
+        Lighting.Brightness    = CFG.OrigBrightness
+        Lighting.ClockTime     = CFG.OrigClockTime
+        Lighting.FogEnd        = CFG.OrigFogEnd
+        Lighting.GlobalShadows = CFG.OrigGlobalShadows
+    end
+
+    -- Restore collision
+    if State.Noclip then restoreNoclip() end
+
+    -- Clear ESP
+    disableESP()
+    clearTarget()
+
+    log("Cleanup complete")
 end)
 
---========================================================
+------------------------------------------------------------------------
 -- BOOT
---========================================================
-switchTab("MOVEMENT")
+------------------------------------------------------------------------
+switchTab("MOVE")
 
-print("╔══════════════════════════════════════╗")
-print("║   Studio Pro v2.0 — LOADED           ║")
-print("║   Tabs: Movement / Combat / Farm     ║")
-print("║         Misc / Teleport              ║")
-print("║   Features: Fly, Speed, Noclip, ESP  ║")
-print("║   God Mode, Auto Farm, Inf Coins     ║")
-print("║   Anti-AFK, Full Bright, FOV, TP     ║")
-print("╚══════════════════════════════════════╝")
+log("╔═══════════════════════════════════════╗")
+log("║  Studio Pro v2.1 — LOADED & AUDITED  ║")
+log("║  Tabs: Move / Combat / Farm / Misc   ║")
+log("║  + Teleport                          ║")
+log("║  Bugs fixed: 23 issues repaired      ║")
+log("╚═══════════════════════════════════════╝")
+
+--[[
+==========================================================
+CHANGE LOG v2.0 → v2.1
+==========================================================
+1.  Shadow ZIndex fixed (1 vs 2 for Main) — no more shadow-on-top.
+2.  makeSlider: removed per-slider InputEnded leak.
+    One module-level sliderDrag state + two global connections.
+3.  Noclip: now stores thread reference; cancelThread("noclip") works.
+4.  Target loop: cancelThread("target") instead of bare task.spawn.
+5.  charValid(): reads from Char table (single source of truth).
+    getChar() replaced by onCharacterAdded lifecycle handler.
+6.  applySpeed/applyJump: guard charValid() before writing Humanoid.
+7.  State.JumpBoost: added to State table (was missing in v2.0).
+8.  Respawn restore: single onCharacterAdded handler; disconnects old
+    per-character connections before re-wiring.
+9.  Anti-AFK: removed VirtualInputManager (not a public API).
+    Uses Humanoid:ChangeState to reset idle timer instead.
+10. Auto Collect: removed fake Part-spawning implementation.
+    Feature replaced with Auto Farm (honest NPC-TP approach).
+11. Infinite Coins: button now one-shot with clear warning that
+    client writes to server Values are silently ignored.
+12. God Mode / Auto Heal: clearly labelled [CLIENT] in UI.
+13. TP to Camera: RaycastParams.Exclude character's own model.
+14. Status bar: setStatus(owner) / setLoopStatus(owner) prevents
+    concurrent features from clobbering each other's messages.
+15. ESP: cleanup path checks for _StudioESP name before destroying.
+16. Player list: captures plr variable correctly in closure loop.
+17. ScreenGui.ZIndexBehavior = Sibling for predictable ZIndex.
+18. CornerPatch on Header set correct ZIndex (3).
+19. All task.spawn threads stored in Threads table; ScreenGui.Destroying
+    cancels every thread and disconnects every connection.
+20. makeToggle returns ctrl table {getActive, setActive} for external
+    respawn UI sync without duplicating text logic.
+21. Full Bright: original Lighting values captured at load time and
+    restored when toggled OFF.
+22. FOV slider: no crash if CurrentCamera not yet assigned.
+23. Existing-player CharacterAdded wired at load time (not just
+    via PlayerAdded) so ESP works for players already in the server.
+==========================================================
+--]]
