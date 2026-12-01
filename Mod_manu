@@ -1,0 +1,1170 @@
+--==================================================
+-- ANUJ_KASHYAP | COMPACT LUXURY MOD MENU
+-- Roblox LocalScript | Mobile Friendly UI
+--==================================================
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+
+local Player = Players.LocalPlayer
+local PlayerGui = Player:WaitForChild("PlayerGui")
+
+local CONFIG = {
+	-- Wallhack / ESP
+	ESP_Enabled = true,
+	ESP_Players = true,
+	ESP_Guardians = true,
+	ESP_Eggs = true,
+	FillTransparency = 0.35,
+	OutlineTransparency = 0,
+	RainbowSpeed = 0.4,
+
+	-- Auto Aim
+	AutoAim_Enabled = false,
+	Smoothness = 0.28,
+	MaxScreenRatio = 0.42,
+	CheckWall = true,
+
+	-- Teleport
+	HeightAboveTarget = 6,
+	ZoneHeightOffset = 4,
+	AutoTP_Enabled = false,
+	AutoTP_Interval = 0.05,
+	TP_Mode = "Player", -- "Player" या "Mob"
+	IgnoreTeamMates = true,
+
+	-- Speed & Auto Train
+	Speed_Enabled = false,
+	BoostWalkSpeed = 2500,
+	NormalWalkSpeed = 16,
+	VelocityBoost = true,
+	AutoTrain_Enabled = false,
+	AutoTrain_Interval = 1.0,
+
+	-- Top Header 0s Sync
+	TopZero_Enabled = false,
+	TopZero_Interval = 0.05,
+}
+
+local HIGHLIGHTS = {}
+local lastAutoTP = 0
+local lastAutoTrain = 0
+local lastTopZero = 0
+local savedDefaultSpeed = CONFIG.NormalWalkSpeed
+local BIND_NAME = "AnujKashyap_CompactLuxuryMod_Loop"
+
+pcall(function()
+	RunService:UnbindFromRenderStep(BIND_NAME)
+end)
+
+local function getCamera(): Camera?
+	return workspace.CurrentCamera
+end
+
+local function getHumanoid(): Humanoid?
+	local char = Player.Character
+	return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function getMyRoot(): BasePart?
+	local char = Player.Character
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+-- टीम पहचान व एनिमी प्लेयर फ़िल्टर
+local function getPlayerTeamKey(player: Player): string?
+	if player.Team ~= nil then
+		return "Team:" .. tostring(player.Team)
+	end
+	if player.TeamColor ~= nil and player.Neutral == false then
+		return "Color:" .. tostring(player.TeamColor)
+	end
+
+	local attrKeys = { "Team", "team", "Squad", "squad", "Faction", "faction", "Side", "side", "Group", "group" }
+	for _, key in ipairs(attrKeys) do
+		local val = player:GetAttribute(key)
+		if val ~= nil and tostring(val) ~= "" then
+			return "Attr:" .. key .. ":" .. tostring(val)
+		end
+	end
+
+	local char = player.Character
+	if char then
+		for _, key in ipairs(attrKeys) do
+			local val = char:GetAttribute(key)
+			if val ~= nil and tostring(val) ~= "" then
+				return "CharAttr:" .. key .. ":" .. tostring(val)
+			end
+		end
+	end
+	return nil
+end
+
+local function isEnemyPlayer(player: Player): boolean
+	if player == Player then return false end
+	if not CONFIG.IgnoreTeamMates then return true end
+
+	local myKey = getPlayerTeamKey(Player)
+	local theirKey = getPlayerTeamKey(player)
+	if myKey ~= nil and theirKey ~= nil and myKey == theirKey then
+		return false
+	end
+	return true
+end
+
+local function getOwningPlayer(model: Model): Player?
+	local directPlr = Players:GetPlayerFromCharacter(model)
+	if directPlr then return directPlr end
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr.Character and (model == plr.Character or model:IsDescendantOf(plr.Character)) then
+			return plr
+		end
+	end
+	return nil
+end
+
+local function collectEnemyPlayers(): { Model }
+	local list = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if isEnemyPlayer(plr) and plr.Character then
+			table.insert(list, plr.Character)
+		end
+	end
+	return list
+end
+
+local function collectMobs(): { Model }
+	local list = {}
+	local seen = {}
+
+	for _, obj in ipairs(workspace:GetDescendants()) do
+		if obj:IsA("Humanoid") and obj.Parent and obj.Parent:IsA("Model") then
+			local model = obj.Parent
+			if model ~= Player.Character and not seen[model] and getOwningPlayer(model) == nil then
+				seen[model] = true
+				table.insert(list, model)
+			end
+		end
+	end
+	return list
+end
+
+local function isEggOrShellInstance(inst: Instance): boolean
+	if inst:GetAttribute("PackEgg") ~= nil or inst:GetAttribute("Roll") ~= nil then
+		return true
+	end
+	if inst.Name == "Shell" or string.find(string.lower(inst.Name), "egg", 1, true) then
+		return true
+	end
+	return false
+end
+
+local function getAimPart(model: Model): BasePart?
+	local head = model:FindFirstChild("Head")
+	if head and head:IsA("BasePart") then return head end
+
+	local hrp = model:FindFirstChild("HumanoidRootPart")
+	if hrp and hrp:IsA("BasePart") then return hrp end
+
+	return model.PrimaryPart
+end
+
+local function removeHighlight(target: Instance)
+	local hl = HIGHLIGHTS[target]
+	if hl then
+		pcall(function()
+			hl:Destroy()
+		end)
+		HIGHLIGHTS[target] = nil
+	end
+end
+
+local function clearAllHighlights()
+	for target, _ in pairs(HIGHLIGHTS) do
+		removeHighlight(target)
+	end
+end
+
+local function ensureWallThroughHighlight(target: Instance, fillColor: Color3, outlineColor: Color3)
+	if not target or not target.Parent then return end
+
+	local hl = HIGHLIGHTS[target]
+	if not hl or not hl.Parent then
+		if target:IsA("Model") then
+			for _, child in ipairs(target:GetChildren()) do
+				if child:IsA("Highlight") then
+					child:Destroy()
+				end
+			end
+		end
+
+		hl = Instance.new("Highlight")
+		hl.Name = "LuxuryMod_Wallhack"
+		hl.Adornee = target
+		hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+		hl.FillTransparency = CONFIG.FillTransparency
+		hl.OutlineTransparency = CONFIG.OutlineTransparency
+		hl.Parent = PlayerGui
+		HIGHLIGHTS[target] = hl
+	end
+
+	hl.Adornee = target
+	hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	hl.FillColor = fillColor
+	hl.OutlineColor = outlineColor
+	hl.FillTransparency = CONFIG.FillTransparency
+	hl.OutlineTransparency = CONFIG.OutlineTransparency
+end
+
+local function isClearLineOfSight(fromPos: Vector3, toPos: Vector3, targetModel: Model): boolean
+	if not CONFIG.CheckWall then return true end
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local ignoreList = {}
+	if Player.Character then
+		table.insert(ignoreList, Player.Character)
+	end
+	if targetModel then
+		table.insert(ignoreList, targetModel)
+	end
+	params.FilterDescendantsInstances = ignoreList
+
+	local result = workspace:Raycast(fromPos, toPos - fromPos, params)
+	return result == nil
+end
+
+-- TP Functions
+local function getNearestTPTargetRoot(): BasePart?
+	local myRoot = getMyRoot()
+	if not myRoot then return nil end
+
+	local pool = (CONFIG.TP_Mode == "Mob") and collectMobs() or collectEnemyPlayers()
+	local bestRoot: BasePart? = nil
+	local bestDist = math.huge
+
+	for _, model in ipairs(pool) do
+		local hum = model:FindFirstChildOfClass("Humanoid")
+		local root = model:FindFirstChild("HumanoidRootPart") or getAimPart(model)
+		if hum and hum.Health > 0 and root and root:IsA("BasePart") then
+			local d = (root.Position - myRoot.Position).Magnitude
+			if d < bestDist then
+				bestDist = d
+				bestRoot = root
+			end
+		end
+	end
+	return bestRoot
+end
+
+local function tpAboveTarget(targetRoot: BasePart)
+	local char = Player.Character
+	local myRoot = getMyRoot()
+	if not char or not myRoot or not targetRoot or not targetRoot.Parent then return end
+
+	local abovePos = targetRoot.Position + Vector3.new(0, CONFIG.HeightAboveTarget, 0)
+	local lookCF = CFrame.lookAt(abovePos, targetRoot.Position)
+
+	pcall(function()
+		myRoot.AssemblyLinearVelocity = Vector3.zero
+		myRoot.AssemblyAngularVelocity = Vector3.zero
+		char:PivotTo(lookCF)
+	end)
+end
+
+local function normalTPOnce()
+	local targetRoot = getNearestTPTargetRoot()
+	if targetRoot then
+		tpAboveTarget(targetRoot)
+	end
+end
+
+local function getPartPosition(inst: Instance): Vector3?
+	if inst:IsA("BasePart") then
+		return inst.Position
+	elseif inst:IsA("Model") then
+		return inst:GetPivot().Position
+	end
+	return nil
+end
+
+local function findBestZonePosition(keywords: { string }, preferredNumber: string?): Vector3?
+	local myRoot = getMyRoot()
+	local fallbackPos: Vector3? = nil
+	local bestPos: Vector3? = nil
+	local bestDist = math.huge
+
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("BasePart") or desc:IsA("Model") then
+			local lowerName = string.lower(desc.Name)
+			local matched = false
+			for _, kw in ipairs(keywords) do
+				if string.find(lowerName, kw, 1, true) then
+					matched = true
+					break
+				end
+			end
+
+			if matched then
+				local pos = getPartPosition(desc)
+				if pos then
+					if not fallbackPos then fallbackPos = pos end
+					if preferredNumber and preferredNumber ~= "" and string.find(lowerName, preferredNumber, 1, true) then
+						if myRoot then
+							local d = (pos - myRoot.Position).Magnitude
+							if d < bestDist then
+								bestDist = d
+								bestPos = pos
+							end
+						else
+							return pos
+						end
+					elseif not bestPos and myRoot then
+						local d = (pos - myRoot.Position).Magnitude
+						if d < bestDist then
+							bestDist = d
+							bestPos = pos
+						end
+					end
+				end
+			end
+		end
+	end
+	return bestPos or fallbackPos
+end
+
+local function teleportToZone(targetPos: Vector3?)
+	local char = Player.Character
+	local myRoot = getMyRoot()
+	if not char or not myRoot or not targetPos then return end
+
+	local finalPos = targetPos + Vector3.new(0, CONFIG.ZoneHeightOffset, 0)
+	local cf = CFrame.lookAt(finalPos, finalPos + myRoot.CFrame.LookVector)
+
+	pcall(function()
+		myRoot.AssemblyLinearVelocity = Vector3.zero
+		myRoot.AssemblyAngularVelocity = Vector3.zero
+		char:PivotTo(cf)
+	end)
+end
+
+local function tpToBase()
+	local baseAttr = Player:GetAttribute("Base")
+	local preferredNum = baseAttr and tostring(baseAttr) or nil
+	teleportToZone(findBestZonePosition({ "base", "home", "plot", "pen", "spawn" }, preferredNum))
+end
+
+local function tpToTraining()
+	teleportToZone(findBestZonePosition({ "training", "train", "treadmill", "gym", "workout" }, nil))
+end
+
+-- Speed & Auto Train
+local function applyWalkSpeed()
+	local hum = getHumanoid()
+	if not hum then return end
+
+	pcall(function()
+		if CONFIG.Speed_Enabled then
+			hum.WalkSpeed = CONFIG.BoostWalkSpeed
+			if CONFIG.VelocityBoost then
+				local root = getMyRoot()
+				local moveDir = hum.MoveDirection
+				if root and moveDir.Magnitude > 0.05 then
+					local flatDir = Vector3.new(moveDir.X, 0, moveDir.Z).Unit
+					root.AssemblyLinearVelocity = Vector3.new(
+						flatDir.X * CONFIG.BoostWalkSpeed,
+						root.AssemblyLinearVelocity.Y,
+						flatDir.Z * CONFIG.BoostWalkSpeed
+					)
+				end
+			end
+		else
+			hum.WalkSpeed = savedDefaultSpeed
+		end
+	end)
+end
+
+local function triggerTrainingInteract()
+	local keywords = { "training", "train", "treadmill", "gym", "workout" }
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") or desc:IsA("ClickDetector") then
+			local fullLower = string.lower(desc:GetFullName())
+			for _, kw in ipairs(keywords) do
+				if string.find(fullLower, kw, 1, true) then
+					if desc:IsA("ProximityPrompt") then
+						pcall(function() fireproximityprompt(desc) end)
+					elseif desc:IsA("ClickDetector") then
+						pcall(function() fireclickdetector(desc) end)
+					end
+					break
+				end
+			end
+		end
+	end
+end
+
+-- Top Header 0s Sync
+local protectedTexts = {
+	["shop"] = true, ["index"] = true, ["daily"] = true,
+	["store"] = true, ["silver"] = true, ["ready!"] = true,
+	["pets"] = true, ["slow mode"] = true, ["hide pets"] = true,
+}
+
+local function isProtectedText(txt: string): boolean
+	local lower = string.lower(string.gsub(txt, "^%s*(.-)%s*$", "%1"))
+	if protectedTexts[lower] then return true end
+	if string.find(lower, "hatch", 1, true) or string.find(lower, "growing", 1, true) or string.find(lower, "stored", 1, true) then
+		return true
+	end
+	if string.match(lower, "^%d+h%s*%d+m$") or string.match(lower, "^%d+m%s*%d+s$") then
+		return true
+	end
+	return false
+end
+
+local function isExactTopHeader(label: TextLabel): boolean
+	if not label.Visible or isProtectedText(label.Text) then return false end
+	local parent = label.Parent
+	if not parent or not parent:IsA("GuiObject") then return false end
+
+	local cam = getCamera()
+	local viewX = cam and cam.ViewportSize.X or 1920
+	local viewY = cam and cam.ViewportSize.Y or 1080
+	local x = label.AbsolutePosition.X
+	local y = label.AbsolutePosition.Y
+	local parentY = parent.AbsolutePosition.Y
+
+	local insideCenterPanel = (x >= (viewX * 0.16)) and (x <= (viewX * 0.80))
+	local inMainHeaderBand = (y >= (viewY * 0.01)) and (y <= (viewY * 0.16))
+	local parentMatchesHeader = string.find(string.lower(parent.Name), "header", 1, true)
+		or string.find(string.lower(parent.Name), "title", 1, true)
+		or string.find(string.lower(parent.Name), "top", 1, true)
+
+	return insideCenterPanel and (inMainHeaderBand or (parentMatchesHeader and math.abs(y - parentY) < 60))
+end
+
+local function syncTopZeroStep()
+	local pg = Player and Player:FindFirstChildOfClass("PlayerGui")
+	if not pg then return end
+
+	for _, gui in ipairs(pg:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Name ~= "ANUJ_KASHYAP_ULTIMATE" then
+			for _, desc in ipairs(gui:GetDescendants()) do
+				if desc:IsA("TextLabel") and isExactTopHeader(desc) and desc.Text ~= "0s" then
+					pcall(function()
+						desc.Text = "0s"
+					end)
+				end
+			end
+		end
+	end
+end
+
+--==================================================
+-- COMPACT LUXURY UI (MOBILE FRIENDLY)
+--==================================================
+local existingGui = PlayerGui:FindFirstChild("ANUJ_KASHYAP_ULTIMATE")
+if existingGui then
+	existingGui:Destroy()
+end
+
+local Theme = {
+	Background = Color3.fromRGB(9, 9, 14),
+	Panel = Color3.fromRGB(19, 18, 27),
+	Gold = Color3.fromRGB(218, 181, 105),
+	Purple = Color3.fromRGB(157, 83, 255),
+	Cyan = Color3.fromRGB(83, 220, 255),
+	White = Color3.fromRGB(245, 242, 250),
+	Muted = Color3.fromRGB(130, 126, 145),
+	Green = Color3.fromRGB(75, 225, 155),
+}
+
+local function Create(class, props, parent)
+	local obj = Instance.new(class)
+	for k, v in pairs(props or {}) do
+		obj[k] = v
+	end
+	obj.Parent = parent
+	return obj
+end
+
+local function Corner(parent, radius)
+	Create("UICorner", {
+		CornerRadius = UDim.new(0, radius or 9)
+	}, parent)
+end
+
+local function Stroke(parent, color, transparency)
+	return Create("UIStroke", {
+		Color = color or Theme.Gold,
+		Thickness = 1,
+		Transparency = transparency or 0.45
+	}, parent)
+end
+
+local function Label(parent, text, size, color, font)
+	return Create("TextLabel", {
+		BackgroundTransparency = 1,
+		Text = text,
+		TextColor3 = color or Theme.White,
+		TextSize = size or 11,
+		Font = font or Enum.Font.Gotham,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Size = UDim2.new(1, 0, 0, 18)
+	}, parent)
+end
+
+local Screen = Create("ScreenGui", {
+	Name = "ANUJ_KASHYAP_ULTIMATE",
+	ResetOnSpawn = false,
+	DisplayOrder = 999,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+}, PlayerGui)
+
+-- Compact Main Window
+local Main = Create("Frame", {
+	Name = "Main",
+	Size = UDim2.fromOffset(312, 248),
+	Position = UDim2.new(0.5, -156, 0.5, -124),
+	BackgroundColor3 = Theme.Background,
+	BorderSizePixel = 0,
+	ClipsDescendants = true
+}, Screen)
+
+Corner(Main, 13)
+Stroke(Main, Theme.Gold, 0.25)
+
+Create("UIGradient", {
+	Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(22, 17, 34)),
+		ColorSequenceKeypoint.new(1, Theme.Background)
+	}),
+	Rotation = 45
+}, Main)
+
+-- Header
+local Header = Create("Frame", {
+	Size = UDim2.new(1, 0, 0, 40),
+	BackgroundColor3 = Theme.Panel,
+	BorderSizePixel = 0
+}, Main)
+
+Create("UIGradient", {
+	Color = ColorSequence.new(Theme.Panel, Color3.fromRGB(35, 20, 49)),
+	Rotation = 0
+}, Header)
+
+Label(Header, "ANUJ_KASHYAP", 13, Theme.Gold, Enum.Font.GothamBlack).Position =
+	UDim2.fromOffset(10, 4)
+
+local Sub = Label(Header, "LUXURY MOD MENU", 7, Theme.Muted)
+Sub.Position = UDim2.fromOffset(11, 21)
+
+local Min = Create("TextButton", {
+	Size = UDim2.fromOffset(24, 22),
+	Position = UDim2.new(1, -56, 0.5, -11),
+	Text = "—",
+	TextColor3 = Theme.Gold,
+	TextSize = 13,
+	Font = Enum.Font.GothamBold,
+	BackgroundColor3 = Color3.fromRGB(39, 32, 47),
+	BorderSizePixel = 0
+}, Header)
+Corner(Min, 6)
+
+local Close = Create("TextButton", {
+	Size = UDim2.fromOffset(24, 22),
+	Position = UDim2.new(1, -28, 0.5, -11),
+	Text = "×",
+	TextColor3 = Color3.fromRGB(255, 105, 120),
+	TextSize = 15,
+	Font = Enum.Font.GothamBold,
+	BackgroundColor3 = Color3.fromRGB(39, 32, 47),
+	BorderSizePixel = 0
+}, Header)
+Corner(Close, 6)
+
+-- Status Strip
+local Status = Create("Frame", {
+	Size = UDim2.new(1, -14, 0, 20),
+	Position = UDim2.fromOffset(7, 44),
+	BackgroundColor3 = Color3.fromRGB(25, 24, 34),
+	BorderSizePixel = 0
+}, Main)
+Corner(Status, 6)
+
+local StatusText = Label(Status, "● ONLINE", 8, Theme.Green)
+StatusText.Position = UDim2.fromOffset(8, 1)
+
+local Clock = Label(Status, "00:00:00", 8, Theme.Gold)
+Clock.Size = UDim2.fromOffset(58, 18)
+Clock.Position = UDim2.new(1, -64, 0, 1)
+Clock.TextXAlignment = Enum.TextXAlignment.Right
+
+-- Sidebar
+local Sidebar = Create("Frame", {
+	Size = UDim2.new(0, 76, 1, -74),
+	Position = UDim2.fromOffset(7, 68),
+	BackgroundColor3 = Theme.Panel,
+	BorderSizePixel = 0
+}, Main)
+Corner(Sidebar, 8)
+
+Create("UIListLayout", {
+	Padding = UDim.new(0, 5),
+	HorizontalAlignment = Enum.HorizontalAlignment.Center,
+	SortOrder = Enum.SortOrder.LayoutOrder
+}, Sidebar)
+
+Create("UIPadding", {
+	PaddingTop = UDim.new(0, 6),
+	PaddingBottom = UDim.new(0, 6)
+}, Sidebar)
+
+-- Content
+local Content = Create("ScrollingFrame", {
+	Size = UDim2.new(1, -94, 1, -74),
+	Position = UDim2.fromOffset(88, 68),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ScrollBarThickness = 2,
+	ScrollBarImageColor3 = Theme.Purple,
+	CanvasSize = UDim2.new()
+}, Main)
+
+local ContentLayout = Create("UIListLayout", {
+	Padding = UDim.new(0, 6),
+	SortOrder = Enum.SortOrder.LayoutOrder
+}, Content)
+
+Create("UIPadding", {
+	PaddingTop = UDim.new(0, 2),
+	PaddingBottom = UDim.new(0, 8),
+	PaddingRight = UDim.new(0, 4)
+}, Content)
+
+ContentLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+	Content.CanvasSize = UDim2.fromOffset(0, ContentLayout.AbsoluteContentSize.Y + 14)
+end)
+
+-- UI Helpers
+local function Section(text)
+	local t = Label(Content, text, 8, Theme.Gold, Enum.Font.GothamBold)
+	t.Size = UDim2.new(1, 0, 0, 16)
+	return t
+end
+
+local function Card(height)
+	local frame = Create("Frame", {
+		Size = UDim2.new(1, -4, 0, height or 40),
+		BackgroundColor3 = Theme.Panel,
+		BorderSizePixel = 0
+	}, Content)
+	Corner(frame, 8)
+	Stroke(frame, Theme.Purple, 0.75)
+	return frame
+end
+
+local function ActionButton(name, description, accentColor, callback)
+	local frame = Card(42)
+
+	Label(frame, name, 10, Theme.White, Enum.Font.GothamBold).Position =
+		UDim2.fromOffset(8, 3)
+
+	local desc = Label(frame, description, 7, Theme.Muted)
+	desc.Position = UDim2.fromOffset(8, 20)
+
+	local actBtn = Create("TextButton", {
+		Size = UDim2.fromOffset(54, 20),
+		Position = UDim2.new(1, -62, 0.5, -10),
+		BackgroundColor3 = accentColor or Theme.Gold,
+		Text = "RUN",
+		TextColor3 = Color3.fromRGB(15, 14, 20),
+		TextSize = 9,
+		Font = Enum.Font.GothamBlack,
+		BorderSizePixel = 0
+	}, frame)
+	Corner(actBtn, 6)
+
+	actBtn.MouseButton1Click:Connect(function()
+		TweenService:Create(actBtn, TweenInfo.new(0.1), { BackgroundColor3 = Theme.Cyan }):Play()
+		task.delay(0.12, function()
+			if actBtn and actBtn.Parent then
+				TweenService:Create(actBtn, TweenInfo.new(0.12), { BackgroundColor3 = accentColor or Theme.Gold }):Play()
+			end
+		end)
+		callback()
+	end)
+
+	return frame, actBtn
+end
+
+local function Toggle(name, description, getter, setter, onChanged)
+	local frame = Card(42)
+
+	Label(frame, name, 10, Theme.White, Enum.Font.GothamBold).Position =
+		UDim2.fromOffset(8, 3)
+
+	local desc = Label(frame, description, 7, Theme.Muted)
+	desc.Position = UDim2.fromOffset(8, 20)
+
+	local enabled = getter()
+
+	local button = Create("TextButton", {
+		Size = UDim2.fromOffset(34, 18),
+		Position = UDim2.new(1, -42, 0.5, -9),
+		BackgroundColor3 = enabled and Theme.Purple or Color3.fromRGB(55, 53, 65),
+		Text = "",
+		BorderSizePixel = 0
+	}, frame)
+	Corner(button, 12)
+
+	local dot = Create("Frame", {
+		Size = UDim2.fromOffset(12, 12),
+		Position = enabled and UDim2.fromOffset(19, 3) or UDim2.fromOffset(3, 3),
+		BackgroundColor3 = Theme.White,
+		BorderSizePixel = 0
+	}, button)
+	Corner(dot, 12)
+
+	button.MouseButton1Click:Connect(function()
+		enabled = not getter()
+		setter(enabled)
+
+		TweenService:Create(button, TweenInfo.new(0.18), {
+			BackgroundColor3 = enabled and Theme.Purple or Color3.fromRGB(55, 53, 65)
+		}):Play()
+
+		TweenService:Create(dot, TweenInfo.new(0.18), {
+			Position = enabled and UDim2.fromOffset(19, 3) or UDim2.fromOffset(3, 3)
+		}):Play()
+
+		if onChanged then
+			onChanged(enabled)
+		end
+	end)
+
+	return frame
+end
+
+local function Slider(name, min, max, default, step, onChanged)
+	step = step or 1
+	local frame = Card(52)
+
+	Label(frame, name, 10, Theme.White, Enum.Font.GothamBold).Position =
+		UDim2.fromOffset(8, 3)
+
+	local valueLabel = Label(frame, tostring(default), 9, Theme.Gold)
+	valueLabel.Size = UDim2.fromOffset(55, 16)
+	valueLabel.Position = UDim2.new(1, -63, 0, 3)
+	valueLabel.TextXAlignment = Enum.TextXAlignment.Right
+
+	local bar = Create("Frame", {
+		Size = UDim2.new(1, -16, 0, 5),
+		Position = UDim2.fromOffset(8, 30),
+		BackgroundColor3 = Color3.fromRGB(55, 50, 66),
+		BorderSizePixel = 0
+	}, frame)
+	Corner(bar, 6)
+
+	local initPercent = math.clamp((default - min) / (max - min), 0, 1)
+	local fill = Create("Frame", {
+		Size = UDim2.new(initPercent, 0, 1, 0),
+		BackgroundColor3 = Theme.Purple,
+		BorderSizePixel = 0
+	}, bar)
+	Corner(fill, 6)
+
+	local dragging = false
+
+	local function update(x)
+		local percent = math.clamp(
+			(x - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1
+		)
+		local raw = min + (max - min) * percent
+		local value
+		if step >= 1 then
+			value = math.floor((raw / step) + 0.5) * step
+		else
+			value = math.floor((raw / step) + 0.5) * step
+			value = math.floor(value * 100 + 0.5) / 100
+		end
+		value = math.clamp(value, min, max)
+
+		local clampedPercent = (value - min) / (max - min)
+		fill.Size = UDim2.new(clampedPercent, 0, 1, 0)
+		valueLabel.Text = tostring(value)
+		if onChanged then
+			onChanged(value)
+		end
+	end
+
+	bar.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			update(input.Position.X)
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and (
+			input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch
+		) then
+			update(input.Position.X)
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+
+	return frame
+end
+
+-- Pages
+local function ClearPage()
+	for _, child in ipairs(Content:GetChildren()) do
+		if child:IsA("GuiObject") and child ~= ContentLayout then
+			child:Destroy()
+		end
+	end
+end
+
+local function ShowPage(page)
+	ClearPage()
+
+	if page == "HOME" then
+		Section("QUICK CONTROLS")
+		Toggle("Wallhack / ESP", "AlwaysOnTop highlight",
+			function() return CONFIG.ESP_Enabled end,
+			function(v) CONFIG.ESP_Enabled = v end,
+			function(v) if not v then clearAllHighlights() end end
+		)
+		Toggle("Auto Aim", "Smooth aim lock",
+			function() return CONFIG.AutoAim_Enabled end,
+			function(v) CONFIG.AutoAim_Enabled = v end
+		)
+		Toggle("Speed Boost (" .. tostring(CONFIG.BoostWalkSpeed) .. ")", "High speed + velocity",
+			function() return CONFIG.Speed_Enabled end,
+			function(v) CONFIG.Speed_Enabled = v end,
+			function(v)
+				if v then
+					local hum = getHumanoid()
+					if hum and hum.WalkSpeed > 0 and hum.WalkSpeed ~= CONFIG.BoostWalkSpeed then
+						savedDefaultSpeed = hum.WalkSpeed
+					end
+				end
+				applyWalkSpeed()
+			end
+		)
+		Toggle("Top Header 0s", "Top bar timer to 0s",
+			function() return CONFIG.TopZero_Enabled end,
+			function(v) CONFIG.TopZero_Enabled = v end,
+			function(v) if v then syncTopZeroStep() end end
+		)
+
+	elseif page == "VISUAL" then
+		Section("WALLHACK & ESP")
+		Toggle("Master Wallhack", "See through walls",
+			function() return CONFIG.ESP_Enabled end,
+			function(v) CONFIG.ESP_Enabled = v end,
+			function(v) if not v then clearAllHighlights() end end
+		)
+		Toggle("ESP Players", "Enemy players highlight",
+			function() return CONFIG.ESP_Players end,
+			function(v) CONFIG.ESP_Players = v end
+		)
+		Toggle("ESP Mobs", "Guardians & mobs highlight",
+			function() return CONFIG.ESP_Guardians end,
+			function(v) CONFIG.ESP_Guardians = v end
+		)
+		Toggle("ESP Eggs", "Eggs & shells highlight",
+			function() return CONFIG.ESP_Eggs end,
+			function(v) CONFIG.ESP_Eggs = v end
+		)
+		Slider("Fill Transparency", 0, 100, math.floor(CONFIG.FillTransparency * 100), 5, function(val)
+			CONFIG.FillTransparency = val / 100
+		end)
+
+	elseif page == "FEATURES" then
+		Section("COMBAT & TP")
+		Toggle("Auto Aim", "Lock onto target",
+			function() return CONFIG.AutoAim_Enabled end,
+			function(v) CONFIG.AutoAim_Enabled = v end
+		)
+		Toggle("Auto TP", "TP above target",
+			function() return CONFIG.AutoTP_Enabled end,
+			function(v) CONFIG.AutoTP_Enabled = v end,
+			function(v) if v then normalTPOnce() end end
+		)
+
+		local _, modeBtn = ActionButton(
+			"TP Mode",
+			"Target: " .. CONFIG.TP_Mode,
+			Theme.Purple,
+			function()
+				CONFIG.TP_Mode = (CONFIG.TP_Mode == "Player") and "Mob" or "Player"
+				ShowPage("FEATURES")
+			end
+		)
+		modeBtn.Text = CONFIG.TP_Mode
+
+		ActionButton("Normal TP", "TP once to " .. CONFIG.TP_Mode, Theme.Cyan, normalTPOnce)
+		ActionButton("TP Base", "Go to your base", Theme.Green, tpToBase)
+		ActionButton("TP Training", "Go to training", Theme.Gold, tpToTraining)
+		Toggle("Auto Train", "Trigger training prompts",
+			function() return CONFIG.AutoTrain_Enabled end,
+			function(v) CONFIG.AutoTrain_Enabled = v end,
+			function(v) if v then triggerTrainingInteract() end end
+		)
+
+	elseif page == "TOOLS" then
+		Section("SPEED & AIM")
+		Toggle("Speed Boost", "Apply high WalkSpeed",
+			function() return CONFIG.Speed_Enabled end,
+			function(v) CONFIG.Speed_Enabled = v end,
+			function(v)
+				if v then
+					local hum = getHumanoid()
+					if hum and hum.WalkSpeed > 0 and hum.WalkSpeed ~= CONFIG.BoostWalkSpeed then
+						savedDefaultSpeed = hum.WalkSpeed
+					end
+				end
+				applyWalkSpeed()
+			end
+		)
+		Slider("Boost WalkSpeed", 16, 5000, CONFIG.BoostWalkSpeed, 50, function(val)
+			CONFIG.BoostWalkSpeed = val
+			if CONFIG.Speed_Enabled then
+				applyWalkSpeed()
+			end
+		end)
+		Slider("Aim Smoothness %", 5, 100, math.floor(CONFIG.Smoothness * 100), 5, function(val)
+			CONFIG.Smoothness = val / 100
+		end)
+	end
+end
+
+local tabs = { "HOME", "VISUAL", "FEATURES", "TOOLS" }
+
+for i, name in ipairs(tabs) do
+	local btn = Create("TextButton", {
+		Size = UDim2.new(1, -8, 0, 28),
+		BackgroundColor3 = i == 1 and Color3.fromRGB(62, 39, 82) or Theme.Panel,
+		Text = name,
+		TextColor3 = i == 1 and Theme.Gold or Theme.Muted,
+		TextSize = 8,
+		Font = Enum.Font.GothamBold,
+		BorderSizePixel = 0,
+		LayoutOrder = i
+	}, Sidebar)
+
+	Corner(btn, 6)
+
+	btn.MouseButton1Click:Connect(function()
+		for _, other in ipairs(Sidebar:GetChildren()) do
+			if other:IsA("TextButton") then
+				other.BackgroundColor3 = Theme.Panel
+				other.TextColor3 = Theme.Muted
+			end
+		end
+
+		btn.BackgroundColor3 = Color3.fromRGB(62, 39, 82)
+		btn.TextColor3 = Theme.Gold
+
+		ShowPage(name)
+	end)
+end
+
+ShowPage("HOME")
+
+-- Side Logo ("AK") for Minimize & Close Restore
+local Mini = Create("TextButton", {
+	Size = UDim2.fromOffset(44, 44),
+	Position = UDim2.new(0.015, 0, 0.42, 0),
+	BackgroundColor3 = Color3.fromRGB(32, 20, 48),
+	Text = "AK",
+	TextColor3 = Theme.Gold,
+	TextSize = 14,
+	Font = Enum.Font.GothamBlack,
+	Active = true,
+	Draggable = true,
+	Visible = false
+}, Screen)
+Corner(Mini, 22)
+Stroke(Mini, Theme.Gold, 0.1)
+
+local function hideToLogo()
+	Main.Visible = false
+	Mini.Visible = true
+end
+
+local function restoreFromLogo()
+	Mini.Visible = false
+	Main.Visible = true
+end
+
+Min.MouseButton1Click:Connect(hideToLogo)
+Close.MouseButton1Click:Connect(hideToLogo)
+Mini.MouseButton1Click:Connect(restoreFromLogo)
+
+-- Drag Window
+local dragging = false
+local dragStart, startPos
+
+Header.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+	or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = Main.Position
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if dragging and (
+		input.UserInputType == Enum.UserInputType.MouseMovement
+		or input.UserInputType == Enum.UserInputType.Touch
+	) then
+		local delta = input.Position - dragStart
+		Main.Position = UDim2.new(
+			startPos.X.Scale, startPos.X.Offset + delta.X,
+			startPos.Y.Scale, startPos.Y.Offset + delta.Y
+		)
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+	or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = false
+	end
+end)
+
+-- Clock
+task.spawn(function()
+	while Screen.Parent do
+		Clock.Text = os.date("%H:%M:%S")
+		task.wait(1)
+	end
+end)
+
+Player.CharacterAdded:Connect(function()
+	task.wait(0.25)
+	applyWalkSpeed()
+end)
+
+-- Real-Time Feature Loop
+RunService:BindToRenderStep(BIND_NAME, Enum.RenderPriority.Camera.Value + 1, function()
+	pcall(function()
+		local now = os.clock()
+
+		if CONFIG.Speed_Enabled then
+			applyWalkSpeed()
+		end
+
+		if CONFIG.AutoTP_Enabled and (now - lastAutoTP) >= CONFIG.AutoTP_Interval then
+			lastAutoTP = now
+			local targetRoot = getNearestTPTargetRoot()
+			if targetRoot then
+				tpAboveTarget(targetRoot)
+			end
+		end
+
+		if CONFIG.AutoTrain_Enabled and (now - lastAutoTrain) >= CONFIG.AutoTrain_Interval then
+			lastAutoTrain = now
+			triggerTrainingInteract()
+		end
+
+		if CONFIG.TopZero_Enabled and (now - lastTopZero) >= CONFIG.TopZero_Interval then
+			lastTopZero = now
+			syncTopZeroStep()
+		end
+
+		local cam = getCamera()
+		if not cam then return end
+
+		local hue = (now * CONFIG.RainbowSpeed) % 1
+		local c1 = Color3.fromHSV(hue, 1, 1)
+		local c2 = Color3.fromHSV((hue + 0.35) % 1, 1, 1)
+
+		local activeTargets = {}
+		local aimCandidates = {}
+
+		if CONFIG.ESP_Enabled then
+			if CONFIG.ESP_Players then
+				for _, m in ipairs(collectEnemyPlayers()) do
+					local hum = m:FindFirstChildOfClass("Humanoid")
+					if hum and hum.Health > 0 then
+						activeTargets[m] = true
+						ensureWallThroughHighlight(m, c1, c2)
+						table.insert(aimCandidates, m)
+					end
+				end
+			end
+
+			if CONFIG.ESP_Guardians then
+				for _, m in ipairs(collectMobs()) do
+					local hum = m:FindFirstChildOfClass("Humanoid")
+					if hum and hum.Health > 0 then
+						activeTargets[m] = true
+						ensureWallThroughHighlight(m, c2, c1)
+						table.insert(aimCandidates, m)
+					end
+				end
+			end
+
+			if CONFIG.ESP_Eggs then
+				for _, desc in ipairs(workspace:GetDescendants()) do
+					if (desc:IsA("Model") or desc:IsA("BasePart")) and isEggOrShellInstance(desc) then
+						activeTargets[desc] = true
+						ensureWallThroughHighlight(desc, Color3.fromRGB(255, 210, 60), c1)
+					end
+				end
+			end
+		end
+
+		for target, _ in pairs(HIGHLIGHTS) do
+			if not activeTargets[target] then
+				removeHighlight(target)
+			end
+		end
+
+		if CONFIG.AutoAim_Enabled then
+			local viewportSize = cam.ViewportSize
+			local screenCenter = Vector2.new(viewportSize.X / 2, viewportSize.Y / 2)
+			local camPos = cam.CFrame.Position
+			local bestPart: BasePart? = nil
+			local bestScore = math.huge
+
+			for _, model in ipairs(aimCandidates) do
+				local aimPart = getAimPart(model)
+				if aimPart and aimPart:IsA("BasePart") then
+					local screenPos, onScreen = cam:WorldToViewportPoint(aimPart.Position)
+					if onScreen and screenPos.Z > 0 then
+						local screenDist = (Vector2.new(screenPos.X, screenPos.Y) - screenCenter).Magnitude
+						if screenDist <= (viewportSize.X * CONFIG.MaxScreenRatio) then
+							if isClearLineOfSight(camPos, aimPart.Position, model) and screenDist < bestScore then
+								bestScore = screenDist
+								bestPart = aimPart
+							end
+						end
+					end
+				end
+			end
+
+			if bestPart then
+				local desired = CFrame.lookAt(camPos, bestPart.Position)
+				cam.CFrame = cam.CFrame:Lerp(desired, CONFIG.Smoothness)
+			end
+		end
+	end)
+end)
