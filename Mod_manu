@@ -1,12 +1,16 @@
 --==================================================
--- ANUJ_KASHYAP | COMPACT LUXURY MOD MENU
+-- ANUJ_KASHYAP | COMPACT LUXURY MOD MENU (FULL)
 -- Roblox LocalScript | Mobile Friendly UI
+-- Extra: Fly, Noclip, Infinite Jump, FOV, Fullbright,
+--        Anti-AFK, Click TP, Name ESP, Auto Collect
 --==================================================
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
+local Lighting = game:GetService("Lighting")
+local VirtualUser = game:GetService("VirtualUser")
 
 local Player = Players.LocalPlayer
 local PlayerGui = Player:WaitForChild("PlayerGui")
@@ -17,6 +21,7 @@ local CONFIG = {
 	ESP_Players = true,
 	ESP_Guardians = true,
 	ESP_Eggs = true,
+	ESP_Names = true,
 	FillTransparency = 0.35,
 	OutlineTransparency = 0,
 	RainbowSpeed = 0.4,
@@ -34,6 +39,7 @@ local CONFIG = {
 	AutoTP_Interval = 0.05,
 	TP_Mode = "Player", -- "Player" या "Mob"
 	IgnoreTeamMates = true,
+	ClickTP_Enabled = false,
 
 	-- Speed & Auto Train
 	Speed_Enabled = false,
@@ -46,14 +52,32 @@ local CONFIG = {
 	-- Top Header 0s Sync
 	TopZero_Enabled = false,
 	TopZero_Interval = 0.05,
+
+	-- NEW FEATURES
+	Fly_Enabled = false,
+	Fly_Speed = 80,
+	Noclip_Enabled = false,
+	InfJump_Enabled = false,
+	FOV = 70,
+	Fullbright_Enabled = false,
+	AntiAFK_Enabled = true,
+	AutoCollect_Enabled = false,
+	AutoCollect_Interval = 0.8,
 }
 
 local HIGHLIGHTS = {}
+local NAME_BILLS = {}
 local lastAutoTP = 0
 local lastAutoTrain = 0
 local lastTopZero = 0
+local lastAutoCollect = 0
 local savedDefaultSpeed = CONFIG.NormalWalkSpeed
 local BIND_NAME = "AnujKashyap_CompactLuxuryMod_Loop"
+local flyBV, flyBG
+local noclipConn
+local infJumpConn
+local originalAmbient, originalBrightness, originalClockTime, originalFogEnd
+local savedFOV = 70
 
 pcall(function()
 	RunService:UnbindFromRenderStep(BIND_NAME)
@@ -217,6 +241,58 @@ local function ensureWallThroughHighlight(target: Instance, fillColor: Color3, o
 	hl.OutlineColor = outlineColor
 	hl.FillTransparency = CONFIG.FillTransparency
 	hl.OutlineTransparency = CONFIG.OutlineTransparency
+end
+
+-- Name ESP (Billboard)
+local function removeNameBill(target: Instance)
+	local b = NAME_BILLS[target]
+	if b then
+		pcall(function() b:Destroy() end)
+		NAME_BILLS[target] = nil
+	end
+end
+
+local function clearAllNameBills()
+	for t, _ in pairs(NAME_BILLS) do
+		removeNameBill(t)
+	end
+end
+
+local function ensureNameBill(model: Model, text: string, color: Color3)
+	if not model or not model.Parent then return end
+	local head = model:FindFirstChild("Head") or model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+	if not head then return end
+
+	local bill = NAME_BILLS[model]
+	if not bill or not bill.Parent then
+		bill = Instance.new("BillboardGui")
+		bill.Name = "LuxuryMod_NameESP"
+		bill.AlwaysOnTop = true
+		bill.Size = UDim2.fromOffset(160, 28)
+		bill.StudsOffset = Vector3.new(0, 2.6, 0)
+		bill.Adornee = head
+		bill.Parent = PlayerGui
+
+		local label = Instance.new("TextLabel")
+		label.Name = "NameLabel"
+		label.BackgroundTransparency = 1
+		label.Size = UDim2.fromScale(1, 1)
+		label.Font = Enum.Font.GothamBold
+		label.TextSize = 13
+		label.TextStrokeTransparency = 0.4
+		label.TextColor3 = color or Color3.new(1, 1, 1)
+		label.Text = text
+		label.Parent = bill
+
+		NAME_BILLS[model] = bill
+	else
+		bill.Adornee = head
+		local label = bill:FindFirstChild("NameLabel")
+		if label then
+			label.Text = text
+			label.TextColor3 = color or Color3.new(1, 1, 1)
+		end
+	end
 end
 
 local function isClearLineOfSight(fromPos: Vector3, toPos: Vector3, targetModel: Model): boolean
@@ -406,6 +482,33 @@ local function triggerTrainingInteract()
 	end
 end
 
+-- Auto Collect (eggs / prompts nearby)
+local function autoCollectStep()
+	local myRoot = getMyRoot()
+	if not myRoot then return end
+
+	local keywords = { "egg", "shell", "pet", "collect", "pickup", "claim", "hatch" }
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") or desc:IsA("ClickDetector") or desc:IsA("TouchTransmitter") then
+			local parent = desc.Parent
+			local pos = parent and (parent:IsA("BasePart") and parent.Position or (parent:IsA("Model") and parent:GetPivot().Position))
+			if pos and (pos - myRoot.Position).Magnitude <= 18 then
+				local fullLower = string.lower(desc:GetFullName())
+				for _, kw in ipairs(keywords) do
+					if string.find(fullLower, kw, 1, true) or isEggOrShellInstance(parent) then
+						if desc:IsA("ProximityPrompt") then
+							pcall(function() fireproximityprompt(desc) end)
+						elseif desc:IsA("ClickDetector") then
+							pcall(function() fireclickdetector(desc) end)
+						end
+						break
+					end
+				end
+			end
+		end
+	end
+end
+
 -- Top Header 0s Sync
 local protectedTexts = {
 	["shop"] = true, ["index"] = true, ["daily"] = true,
@@ -461,6 +564,190 @@ local function syncTopZeroStep()
 			end
 		end
 	end
+end
+
+--================ FLY =================
+local function stopFly()
+	if flyBV then pcall(function() flyBV:Destroy() end) flyBV = nil end
+	if flyBG then pcall(function() flyBG:Destroy() end) flyBG = nil end
+	local hum = getHumanoid()
+	if hum then
+		pcall(function()
+			hum.PlatformStand = false
+		end)
+	end
+end
+
+local function startFly()
+	stopFly()
+	local root = getMyRoot()
+	local hum = getHumanoid()
+	if not root or not hum then return end
+
+	hum.PlatformStand = true
+
+	flyBV = Instance.new("BodyVelocity")
+	flyBV.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+	flyBV.Velocity = Vector3.zero
+	flyBV.Parent = root
+
+	flyBG = Instance.new("BodyGyro")
+	flyBG.MaxTorque = Vector3.new(1e5, 1e5, 1e5)
+	flyBG.P = 1e4
+	flyBG.Parent = root
+end
+
+local function updateFly()
+	if not CONFIG.Fly_Enabled then return end
+	local root = getMyRoot()
+	local cam = getCamera()
+	if not root or not cam or not flyBV or not flyBG then
+		if CONFIG.Fly_Enabled then startFly() end
+		return
+	end
+
+	local dir = Vector3.zero
+	if UserInputService:IsKeyDown(Enum.KeyCode.W) then dir = dir + cam.CFrame.LookVector end
+	if UserInputService:IsKeyDown(Enum.KeyCode.S) then dir = dir - cam.CFrame.LookVector end
+	if UserInputService:IsKeyDown(Enum.KeyCode.A) then dir = dir - cam.CFrame.RightVector end
+	if UserInputService:IsKeyDown(Enum.KeyCode.D) then dir = dir + cam.CFrame.RightVector end
+	if UserInputService:IsKeyDown(Enum.KeyCode.Space) then dir = dir + Vector3.new(0, 1, 0) end
+	if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then
+		dir = dir - Vector3.new(0, 1, 0)
+	end
+
+	-- Mobile: use MoveDirection if available
+	local hum = getHumanoid()
+	if hum and hum.MoveDirection.Magnitude > 0.05 and dir.Magnitude < 0.05 then
+		dir = hum.MoveDirection
+	end
+
+	if dir.Magnitude > 0 then
+		dir = dir.Unit * CONFIG.Fly_Speed
+	end
+	flyBV.Velocity = dir
+	flyBG.CFrame = cam.CFrame
+end
+
+--================ NOCLIP =================
+local function setNoclip(state: boolean)
+	CONFIG.Noclip_Enabled = state
+	if noclipConn then
+		noclipConn:Disconnect()
+		noclipConn = nil
+	end
+	if not state then
+		local char = Player.Character
+		if char then
+			for _, part in ipairs(char:GetDescendants()) do
+				if part:IsA("BasePart") then
+					part.CanCollide = true
+				end
+			end
+		end
+		return
+	end
+	noclipConn = RunService.Stepped:Connect(function()
+		if not CONFIG.Noclip_Enabled then return end
+		local char = Player.Character
+		if not char then return end
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") then
+				part.CanCollide = false
+			end
+		end
+	end)
+end
+
+--================ INFINITE JUMP =================
+local function setInfJump(state: boolean)
+	CONFIG.InfJump_Enabled = state
+	if infJumpConn then
+		infJumpConn:Disconnect()
+		infJumpConn = nil
+	end
+	if not state then return end
+	infJumpConn = UserInputService.JumpRequest:Connect(function()
+		if not CONFIG.InfJump_Enabled then return end
+		local hum = getHumanoid()
+		if hum then
+			hum:ChangeState(Enum.HumanoidStateType.Jumping)
+		end
+	end)
+end
+
+--================ FOV =================
+local function applyFOV()
+	local cam = getCamera()
+	if cam then
+		cam.FieldOfView = CONFIG.FOV
+	end
+end
+
+--================ FULLBRIGHT =================
+local function setFullbright(state: boolean)
+	CONFIG.Fullbright_Enabled = state
+	if state then
+		originalAmbient = Lighting.Ambient
+		originalBrightness = Lighting.Brightness
+		originalClockTime = Lighting.ClockTime
+		originalFogEnd = Lighting.FogEnd
+		Lighting.Ambient = Color3.new(1, 1, 1)
+		Lighting.Brightness = 2
+		Lighting.ClockTime = 14
+		Lighting.FogEnd = 1e6
+	else
+		if originalAmbient then Lighting.Ambient = originalAmbient end
+		if originalBrightness then Lighting.Brightness = originalBrightness end
+		if originalClockTime then Lighting.ClockTime = originalClockTime end
+		if originalFogEnd then Lighting.FogEnd = originalFogEnd end
+	end
+end
+
+--================ ANTI AFK =================
+local function setupAntiAFK()
+	Player.Idled:Connect(function()
+		if not CONFIG.AntiAFK_Enabled then return end
+		pcall(function()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton2(Vector2.new())
+		end)
+	end)
+end
+setupAntiAFK()
+
+--================ CLICK TP =================
+local clickTPConn
+local function setClickTP(state: boolean)
+	CONFIG.ClickTP_Enabled = state
+	if clickTPConn then
+		clickTPConn:Disconnect()
+		clickTPConn = nil
+	end
+	if not state then return end
+	clickTPConn = UserInputService.InputBegan:Connect(function(input, gp)
+		if gp then return end
+		if not CONFIG.ClickTP_Enabled then return end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			local cam = getCamera()
+			local myRoot = getMyRoot()
+			if not cam or not myRoot then return end
+			local unitRay = cam:ScreenPointToRay(input.Position.X, input.Position.Y)
+			local params = RaycastParams.new()
+			params.FilterType = Enum.RaycastFilterType.Exclude
+			if Player.Character then
+				params.FilterDescendantsInstances = { Player.Character }
+			end
+			local result = workspace:Raycast(unitRay.Origin, unitRay.Direction * 1000, params)
+			if result then
+				local pos = result.Position + Vector3.new(0, 3, 0)
+				pcall(function()
+					myRoot.AssemblyLinearVelocity = Vector3.zero
+					Player.Character:PivotTo(CFrame.new(pos))
+				end)
+			end
+		end
+	end)
 end
 
 --==================================================
@@ -524,11 +811,10 @@ local Screen = Create("ScreenGui", {
 	ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 }, PlayerGui)
 
--- Compact Main Window
 local Main = Create("Frame", {
 	Name = "Main",
-	Size = UDim2.fromOffset(312, 248),
-	Position = UDim2.new(0.5, -156, 0.5, -124),
+	Size = UDim2.fromOffset(312, 280),
+	Position = UDim2.new(0.5, -156, 0.5, -140),
 	BackgroundColor3 = Theme.Background,
 	BorderSizePixel = 0,
 	ClipsDescendants = true
@@ -545,7 +831,6 @@ Create("UIGradient", {
 	Rotation = 45
 }, Main)
 
--- Header
 local Header = Create("Frame", {
 	Size = UDim2.new(1, 0, 0, 40),
 	BackgroundColor3 = Theme.Panel,
@@ -560,7 +845,7 @@ Create("UIGradient", {
 Label(Header, "ANUJ_KASHYAP", 13, Theme.Gold, Enum.Font.GothamBlack).Position =
 	UDim2.fromOffset(10, 4)
 
-local Sub = Label(Header, "LUXURY MOD MENU", 7, Theme.Muted)
+local Sub = Label(Header, "LUXURY MOD MENU  •  FULL", 7, Theme.Muted)
 Sub.Position = UDim2.fromOffset(11, 21)
 
 local Min = Create("TextButton", {
@@ -587,7 +872,6 @@ local Close = Create("TextButton", {
 }, Header)
 Corner(Close, 6)
 
--- Status Strip
 local Status = Create("Frame", {
 	Size = UDim2.new(1, -14, 0, 20),
 	Position = UDim2.fromOffset(7, 44),
@@ -604,7 +888,6 @@ Clock.Size = UDim2.fromOffset(58, 18)
 Clock.Position = UDim2.new(1, -64, 0, 1)
 Clock.TextXAlignment = Enum.TextXAlignment.Right
 
--- Sidebar
 local Sidebar = Create("Frame", {
 	Size = UDim2.new(0, 76, 1, -74),
 	Position = UDim2.fromOffset(7, 68),
@@ -624,7 +907,6 @@ Create("UIPadding", {
 	PaddingBottom = UDim.new(0, 6)
 }, Sidebar)
 
--- Content
 local Content = Create("ScrollingFrame", {
 	Size = UDim2.new(1, -94, 1, -74),
 	Position = UDim2.fromOffset(88, 68),
@@ -650,7 +932,6 @@ ContentLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
 	Content.CanvasSize = UDim2.fromOffset(0, ContentLayout.AbsoluteContentSize.Y + 14)
 end)
 
--- UI Helpers
 local function Section(text)
 	local t = Label(Content, text, 8, Theme.Gold, Enum.Font.GothamBold)
 	t.Size = UDim2.new(1, 0, 0, 16)
@@ -829,7 +1110,6 @@ local function Slider(name, min, max, default, step, onChanged)
 	return frame
 end
 
--- Pages
 local function ClearPage()
 	for _, child in ipairs(Content:GetChildren()) do
 		if child:IsA("GuiObject") and child ~= ContentLayout then
@@ -846,13 +1126,13 @@ local function ShowPage(page)
 		Toggle("Wallhack / ESP", "AlwaysOnTop highlight",
 			function() return CONFIG.ESP_Enabled end,
 			function(v) CONFIG.ESP_Enabled = v end,
-			function(v) if not v then clearAllHighlights() end end
+			function(v) if not v then clearAllHighlights() clearAllNameBills() end end
 		)
 		Toggle("Auto Aim", "Smooth aim lock",
 			function() return CONFIG.AutoAim_Enabled end,
 			function(v) CONFIG.AutoAim_Enabled = v end
 		)
-		Toggle("Speed Boost (" .. tostring(CONFIG.BoostWalkSpeed) .. ")", "High speed + velocity",
+		Toggle("Speed Boost", "High speed + velocity",
 			function() return CONFIG.Speed_Enabled end,
 			function(v) CONFIG.Speed_Enabled = v end,
 			function(v)
@@ -865,10 +1145,14 @@ local function ShowPage(page)
 				applyWalkSpeed()
 			end
 		)
-		Toggle("Top Header 0s", "Top bar timer to 0s",
-			function() return CONFIG.TopZero_Enabled end,
-			function(v) CONFIG.TopZero_Enabled = v end,
-			function(v) if v then syncTopZeroStep() end end
+		Toggle("Fly", "WASD + Space / Ctrl",
+			function() return CONFIG.Fly_Enabled end,
+			function(v) CONFIG.Fly_Enabled = v end,
+			function(v) if v then startFly() else stopFly() end end
+		)
+		Toggle("Noclip", "Walk through walls",
+			function() return CONFIG.Noclip_Enabled end,
+			function(v) setNoclip(v) end
 		)
 
 	elseif page == "VISUAL" then
@@ -876,11 +1160,16 @@ local function ShowPage(page)
 		Toggle("Master Wallhack", "See through walls",
 			function() return CONFIG.ESP_Enabled end,
 			function(v) CONFIG.ESP_Enabled = v end,
-			function(v) if not v then clearAllHighlights() end end
+			function(v) if not v then clearAllHighlights() clearAllNameBills() end end
 		)
 		Toggle("ESP Players", "Enemy players highlight",
 			function() return CONFIG.ESP_Players end,
 			function(v) CONFIG.ESP_Players = v end
+		)
+		Toggle("ESP Names", "Show name + distance",
+			function() return CONFIG.ESP_Names end,
+			function(v) CONFIG.ESP_Names = v end,
+			function(v) if not v then clearAllNameBills() end end
 		)
 		Toggle("ESP Mobs", "Guardians & mobs highlight",
 			function() return CONFIG.ESP_Guardians end,
@@ -890,8 +1179,16 @@ local function ShowPage(page)
 			function() return CONFIG.ESP_Eggs end,
 			function(v) CONFIG.ESP_Eggs = v end
 		)
+		Toggle("Fullbright", "No darkness / fog",
+			function() return CONFIG.Fullbright_Enabled end,
+			function(v) setFullbright(v) end
+		)
 		Slider("Fill Transparency", 0, 100, math.floor(CONFIG.FillTransparency * 100), 5, function(val)
 			CONFIG.FillTransparency = val / 100
+		end)
+		Slider("FOV", 50, 120, CONFIG.FOV, 1, function(val)
+			CONFIG.FOV = val
+			applyFOV()
 		end)
 
 	elseif page == "FEATURES" then
@@ -904,6 +1201,10 @@ local function ShowPage(page)
 			function() return CONFIG.AutoTP_Enabled end,
 			function(v) CONFIG.AutoTP_Enabled = v end,
 			function(v) if v then normalTPOnce() end end
+		)
+		Toggle("Click TP", "Click / touch to TP",
+			function() return CONFIG.ClickTP_Enabled end,
+			function(v) setClickTP(v) end
 		)
 
 		local _, modeBtn = ActionButton(
@@ -925,9 +1226,13 @@ local function ShowPage(page)
 			function(v) CONFIG.AutoTrain_Enabled = v end,
 			function(v) if v then triggerTrainingInteract() end end
 		)
+		Toggle("Auto Collect", "Nearby eggs / pets",
+			function() return CONFIG.AutoCollect_Enabled end,
+			function(v) CONFIG.AutoCollect_Enabled = v end
+		)
 
 	elseif page == "TOOLS" then
-		Section("SPEED & AIM")
+		Section("MOVEMENT & MISC")
 		Toggle("Speed Boost", "Apply high WalkSpeed",
 			function() return CONFIG.Speed_Enabled end,
 			function(v) CONFIG.Speed_Enabled = v end,
@@ -941,11 +1246,27 @@ local function ShowPage(page)
 				applyWalkSpeed()
 			end
 		)
+		Toggle("Infinite Jump", "Jump mid-air",
+			function() return CONFIG.InfJump_Enabled end,
+			function(v) setInfJump(v) end
+		)
+		Toggle("Anti-AFK", "Prevent idle kick",
+			function() return CONFIG.AntiAFK_Enabled end,
+			function(v) CONFIG.AntiAFK_Enabled = v end
+		)
+		Toggle("Top Header 0s", "Top bar timer to 0s",
+			function() return CONFIG.TopZero_Enabled end,
+			function(v) CONFIG.TopZero_Enabled = v end,
+			function(v) if v then syncTopZeroStep() end end
+		)
 		Slider("Boost WalkSpeed", 16, 5000, CONFIG.BoostWalkSpeed, 50, function(val)
 			CONFIG.BoostWalkSpeed = val
 			if CONFIG.Speed_Enabled then
 				applyWalkSpeed()
 			end
+		end)
+		Slider("Fly Speed", 20, 200, CONFIG.Fly_Speed, 5, function(val)
+			CONFIG.Fly_Speed = val
 		end)
 		Slider("Aim Smoothness %", 5, 100, math.floor(CONFIG.Smoothness * 100), 5, function(val)
 			CONFIG.Smoothness = val / 100
@@ -986,7 +1307,6 @@ end
 
 ShowPage("HOME")
 
--- Side Logo ("AK") for Minimize & Close Restore
 local Mini = Create("TextButton", {
 	Size = UDim2.fromOffset(44, 44),
 	Position = UDim2.new(0.015, 0, 0.42, 0),
@@ -1016,7 +1336,6 @@ Min.MouseButton1Click:Connect(hideToLogo)
 Close.MouseButton1Click:Connect(hideToLogo)
 Mini.MouseButton1Click:Connect(restoreFromLogo)
 
--- Drag Window
 local dragging = false
 local dragStart, startPos
 
@@ -1049,7 +1368,6 @@ UserInputService.InputEnded:Connect(function(input)
 	end
 end)
 
--- Clock
 task.spawn(function()
 	while Screen.Parent do
 		Clock.Text = os.date("%H:%M:%S")
@@ -1060,6 +1378,10 @@ end)
 Player.CharacterAdded:Connect(function()
 	task.wait(0.25)
 	applyWalkSpeed()
+	if CONFIG.Fly_Enabled then startFly() end
+	if CONFIG.Noclip_Enabled then setNoclip(true) end
+	if CONFIG.InfJump_Enabled then setInfJump(true) end
+	applyFOV()
 end)
 
 -- Real-Time Feature Loop
@@ -1069,6 +1391,10 @@ RunService:BindToRenderStep(BIND_NAME, Enum.RenderPriority.Camera.Value + 1, fun
 
 		if CONFIG.Speed_Enabled then
 			applyWalkSpeed()
+		end
+
+		if CONFIG.Fly_Enabled then
+			updateFly()
 		end
 
 		if CONFIG.AutoTP_Enabled and (now - lastAutoTP) >= CONFIG.AutoTP_Interval then
@@ -1084,6 +1410,11 @@ RunService:BindToRenderStep(BIND_NAME, Enum.RenderPriority.Camera.Value + 1, fun
 			triggerTrainingInteract()
 		end
 
+		if CONFIG.AutoCollect_Enabled and (now - lastAutoCollect) >= CONFIG.AutoCollect_Interval then
+			lastAutoCollect = now
+			autoCollectStep()
+		end
+
 		if CONFIG.TopZero_Enabled and (now - lastTopZero) >= CONFIG.TopZero_Interval then
 			lastTopZero = now
 			syncTopZeroStep()
@@ -1097,7 +1428,9 @@ RunService:BindToRenderStep(BIND_NAME, Enum.RenderPriority.Camera.Value + 1, fun
 		local c2 = Color3.fromHSV((hue + 0.35) % 1, 1, 1)
 
 		local activeTargets = {}
+		local activeNames = {}
 		local aimCandidates = {}
+		local myRoot = getMyRoot()
 
 		if CONFIG.ESP_Enabled then
 			if CONFIG.ESP_Players then
@@ -1107,6 +1440,15 @@ RunService:BindToRenderStep(BIND_NAME, Enum.RenderPriority.Camera.Value + 1, fun
 						activeTargets[m] = true
 						ensureWallThroughHighlight(m, c1, c2)
 						table.insert(aimCandidates, m)
+
+						if CONFIG.ESP_Names and myRoot then
+							local root = m:FindFirstChild("HumanoidRootPart") or getAimPart(m)
+							local dist = root and math.floor((root.Position - myRoot.Position).Magnitude) or 0
+							local plr = getOwningPlayer(m)
+							local name = plr and plr.Name or m.Name
+							ensureNameBill(m, string.format("%s [%dm]", name, dist), c1)
+							activeNames[m] = true
+						end
 					end
 				end
 			end
@@ -1135,6 +1477,11 @@ RunService:BindToRenderStep(BIND_NAME, Enum.RenderPriority.Camera.Value + 1, fun
 		for target, _ in pairs(HIGHLIGHTS) do
 			if not activeTargets[target] then
 				removeHighlight(target)
+			end
+		end
+		for target, _ in pairs(NAME_BILLS) do
+			if not activeNames[target] then
+				removeNameBill(target)
 			end
 		end
 
